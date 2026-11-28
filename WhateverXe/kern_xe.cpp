@@ -14962,6 +14962,43 @@ static void display13PatternTick() {
  uint32_t rec[8]={step,display13PatternSaved[0],display13PatternSaved[1],r(0x70180),r(0x70034),r(0x7019C),r(0x70040),r(0xC7200)};
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelPattern",rec,sizeof(rec));
 }
+// Opt-in -wex-panel-crc: 30 s after light-up, 10 s per step with plane 1
+// off and the pipe bottom colour 1 black, 2 white, 3 red, 4 blue; 5 restore
+// (desktop). At >=5 s into each step the panel's sink CRC (0x240-0x245,
+// R/Cr G/Y B/Cb) is captured once. Consistent per-channel CRCs (red's G/B
+// equal black's, red's R equals white's) prove the panel receives exact
+// pixels; anything else means the stream is corrupted on the way.
+static bool display13CRCTest {},display13CRCDone {};static uint64_t display13CRCStartNs {};
+static uint32_t display13CRCSaved[2] {};static bool display13CRCHaveSaved {};
+static uint8_t display13CRCRec[6][8] {};static uint32_t display13CRCCaptured {};
+static bool (*display13CRCReadFn)(uint8_t *) {};
+static void display13CRCTick() {
+ auto &c=display13FBPower;
+ if(!display13CRCTest || display13CRCDone || !display13CRCStartNs || !c.map || !c.map->getVirtualAddress() || c.map->getLength()<0x1000000)return;
+ uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
+ const uint64_t elapsed=(ns-display13CRCStartNs)/1000000000ULL;
+ if(elapsed<30)return;
+ uint32_t step=1+uint32_t((elapsed-30)/10);const uint32_t into=uint32_t((elapsed-30)%10);
+ if(step>6)step=6;
+ const auto va=c.map->getVirtualAddress();
+ auto r=[&](uint32_t o)->volatile uint32_t &{return *reinterpret_cast<volatile uint32_t *>(va+o);};
+ if(r(0x70180)==UINT32_MAX)return;
+ if(!display13CRCHaveSaved){display13CRCSaved[0]=r(0x70180);display13CRCSaved[1]=r(0x70034);display13CRCHaveSaved=true;}
+ const uint32_t saved=display13CRCSaved[0]|0x80000000U;
+ static constexpr uint32_t colours[4]={0,0x3FFFFFFFU,0x3FF00000U,0x000003FFU};
+ if(step<=4){r(0x70034)=colours[step-1];r(0x70180)=saved&~0x80000000U;r(0x7019C)=r(0x7019C);}
+ else if(step>=5){r(0x70034)=display13CRCSaved[1];r(0x70180)=saved;r(0x7019C)=r(0x7019C);}
+ if(step<=5 && into>=5 && !(display13CRCCaptured&(1U<<step)) && display13CRCReadFn) {
+  display13CRCCaptured|=1U<<step;
+  auto e=display13CRCRec[step-1];e[0]=uint8_t(step);
+  if(!display13CRCReadFn(e+1))e[7]=0xEE;
+ }
+ if(step==6)display13CRCDone=true;
+ uint32_t meta[4]={step,display13CRCCaptured,r(0x70180),r(0x70034)};
+ auto root=IORegistryEntry::getRegistryRoot();
+ root->setProperty("WEXPanelCRCTest",display13CRCRec,sizeof(display13CRCRec));
+ root->setProperty("WEXPanelCRCTestMeta",meta,sizeof(meta));
+}
 static uint32_t display13BLSaved[3] {};static bool display13BLHaveSaved {};
 // -wex-panel-blprobe (MMIO only): 60 s after light-up, then 20 s each:
 // 1 PP_CONTROL bit2 (EDP_BLC_ENABLE) off; 2 on + 100% PCH PWM at 1 kHz;
@@ -15018,6 +15055,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  if(display13NoASSRFn)display13NoASSRFn();
  display13BLProbeTick();
  display13PatternTick();
+ display13CRCTick();
  display13TimingCapture("WEXPanelTimingLive",false);
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();
  if(display13NoGamma && c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
@@ -15027,7 +15065,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
   uint32_t rec[4]={before,*mode,display13NoGammaCount,display13SamplerTicks};
   IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelNoGamma",rec,sizeof(rec));
  }
- const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2;
+ const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2 || (display13CRCTest && !display13CRCDone);
  if(++display13SamplerTicks<(patternActive?400U:(display13ProbeEnabled||display13NoASSRFn||display13BLProbe||display13NoGamma)?120U:60U) && display13SamplerCall) {
   uint64_t deadline=0;clock_interval_to_deadline((display13SamplerTicks<6||patternActive)?1:5,kSecondScale,&deadline);
   thread_call_enter_delayed(display13SamplerCall,deadline);
@@ -15143,6 +15181,8 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
    display13NoGamma=checkKernelArgument("-wex-panel-nogamma");
    display13Pattern=checkKernelArgument("-wex-panel-pattern");
    display13Fix2=checkKernelArgument("-wex-panel-fix2");
+   display13CRCTest=checkKernelArgument("-wex-panel-crc");
+   if(display13CRCTest){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13CRCStartNs);display13CRCReadFn=&XE::display13PanelSinkCRC;}
    if(display13Fix2){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13Fix2StartNs);display13Fix2Fn=&XE::display13PanelFix2;}
    if(display13Pattern){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PatternStartNs);}
    if(display13BLProbe){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13BLProbeStartNs);}
@@ -15449,6 +15489,32 @@ void XE::display13PanelNoASSR() {
  if((tpBefore&0x40) || (sinkBefore&1))++display13NoASSRCount;
  uint32_t rec[7]={tpBefore,*reg,sinkBefore,sinkAfter,w,display13NoASSRCount,aux};
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelNoASSR",rec,sizeof(rec));
+}
+// Sink CRC of the current frame: enable TEST_SINK, wait ~3 frames, read
+// R/G/B CRC + TEST_SINK_MISC (7 bytes), disable. Returns false without AUX.
+bool XE::display13PanelSinkCRC(uint8_t *out) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ if(!s->display13FramebufferRequested || !s->adlnOutputWiring.panel || !c.lock || !c.map)return false;
+ const auto ddi=s->firmwarePorts.panel.ddi;
+ auto port=ddi<2 && s->tglPortByDDI ? reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi) : nullptr;
+ if(!port)return false;
+ bool pg=false,aux=false,ok=false;
+ port->retain();
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};pg=display13PanelPowerReference(true);if(pg)aux=c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete;}
+ IOLockUnlock(c.lock);
+ if(aux) {
+  uint8_t on=1,off=0;
+  ok=!wrapDisplay13WriteAUX(port,0x270,&on,1);
+  IOSleep(100);
+  ok=!wrapDisplay13ReadAUX(port,0x240,out,7) && ok;
+  wrapDisplay13WriteAUX(port,0x270,&off,1);
+ }
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};if(aux)c.bridge.putAUX(io,ddi);if(pg)display13PanelPowerReference(false);}
+ IOLockUnlock(c.lock);
+ port->release();
+ return ok;
 }
 void XE::display13PanelFix2() {
  auto s=callbackXE;auto &c=display13FBPower;

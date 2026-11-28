@@ -162,5 +162,6 @@
   "-wex-panel-nogamma": [],
   "-wex-panel-pattern": [],
   "-wex-panel-fix2": [],
-  "-wex-panel-nodsc": []
+  "-wex-panel-nodsc": [],
+  "-wex-panel-crc": []
 }
