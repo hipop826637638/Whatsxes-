@@ -163,5 +163,6 @@
   "-wex-panel-pattern": [],
   "-wex-panel-fix2": [],
   "-wex-panel-nodsc": [],
-  "-wex-panel-crc": []
+  "-wex-panel-crc": [],
+  "-wex-panel-pps1": []
 }

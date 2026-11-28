@@ -4821,6 +4821,47 @@ static const uint32_t display13TimingRegList[]={0x60000,0x60004,0x60008,0x6000C,
  0x60400,0x60404,0x60410,0x60030,0x60034,0x60040,0x60044,0x6007C,0x60540,0x64000,0x70008,0x70030,
  0x70180,0x70188,0x70190,0x68180,0x68170,0x68174,0x68280,0x68270,0x68274,0x78000,0x78004,
  0x164280,0x164284,0x164288,0x46010,0x46014};
+// Both panel power sequencers and backlight controllers (ADL-P supports
+// dual eDP: PPS 0/1 at 0xC7200/0xC7300, BLC 0/1 at 0xC8250/0xC8350) plus
+// UTIL_PIN_CTL. Firmware copy taken at the first native SetMode; the live
+// copy each sampler tick. Opt-in -wex-panel-pps1 restores the firmware
+// PPS1 control and BLC1 state once, 60 s after light-up, if firmware had
+// them on and native turned them off.
+static const uint32_t display13PPSRegs[]={0xC7200,0xC7204,0xC7208,0xC720C,0xC7210,0xC7300,0xC7304,0xC7308,0xC730C,0xC7310,
+ 0xC8250,0xC8254,0xC8258,0xC8350,0xC8354,0xC8358,0x48400};
+static uint32_t display13PPSFW[sizeof(display13PPSRegs)/sizeof(display13PPSRegs[0])] {};static bool display13PPSFWHave {};
+static void display13PPSCapture(bool firmware) {
+ auto &c=display13FBPower;
+ if(!c.map || !c.map->getVirtualAddress() || c.map->getLength()<0x1000000)return;
+ if(firmware && display13PPSFWHave)return;
+ constexpr unsigned n=sizeof(display13PPSRegs)/sizeof(display13PPSRegs[0]);
+ uint32_t v[n] {};const auto va=c.map->getVirtualAddress();
+ for(unsigned i=0;i<n;++i)v[i]=*reinterpret_cast<volatile uint32_t *>(va+display13PPSRegs[i]);
+ if(firmware){memcpy(display13PPSFW,v,sizeof(v));display13PPSFWHave=true;}
+ IORegistryEntry::getRegistryRoot()->setProperty(firmware?"WEXPanelPPSFirmware":"WEXPanelPPSLive",v,sizeof(v));
+}
+static bool display13PPS1Restore {},display13PPS1Done {};static uint64_t display13PPS1StartNs {};
+static void display13PPS1Tick() {
+ auto &c=display13FBPower;
+ if(!display13PPS1Restore || display13PPS1Done || !display13PPS1StartNs || !display13PPSFWHave ||
+    !c.map || !c.map->getVirtualAddress() || c.map->getLength()<0x1000000)return;
+ uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
+ if((ns-display13PPS1StartNs)/1000000000ULL<60)return;
+ display13PPS1Done=true;
+ const auto va=c.map->getVirtualAddress();
+ auto r=[&](uint32_t o)->volatile uint32_t &{return *reinterpret_cast<volatile uint32_t *>(va+o);};
+ // indices: 6 PP_CONTROL_1, 13..15 BLC1 CTL/FREQ/DUTY, 16 UTIL_PIN.
+ uint32_t rec[12]={1,r(0xC7300),r(0xC7304),r(0xC8350),r(0xC8354),r(0xC8358),r(0x48400)};
+ const uint32_t fwPP=display13PPSFW[6],fwCtl=display13PPSFW[13],fwFreq=display13PPSFW[14],fwDuty=display13PPSFW[15],fwUtil=display13PPSFW[16];
+ if(fwPP!=UINT32_MAX && (fwPP&7) && (rec[2]&7)!=(fwPP&7)){r(0xC7304)=rec[2]|(fwPP&7);rec[0]|=2;}
+ if(fwCtl!=UINT32_MAX && (fwCtl&0x80000000U) && !(rec[3]&0x80000000U)) {
+  r(0xC8354)=fwFreq;r(0xC8358)=fwDuty;r(0xC8350)=fwCtl;rec[0]|=4;
+ }
+ if(fwUtil!=UINT32_MAX && (fwUtil&0x80000000U) && !(rec[6]&0x80000000U)){r(0x48400)=fwUtil;rec[0]|=8;}
+ IODelay(1000);
+ rec[7]=r(0xC7300);rec[8]=r(0xC7304);rec[9]=r(0xC8350);rec[10]=r(0xC8358);rec[11]=r(0x48400);
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelPPS1Restore",rec,sizeof(rec));
+}
 static bool display13TimingCapture(const char *name,bool once) {
  auto &c=display13FBPower;
  if(!c.map || !c.map->getVirtualAddress() || c.map->getLength()<0x1000000)return false;
@@ -7320,7 +7361,7 @@ static const uint8_t *display13TableTiming(void *fb,uint32_t &index) {
 
 uint32_t XE::wrapDisplay13TCSetModeRepair(void *controller,void *fb,const void *timing) {
     auto self=callbackXE;
-    if(self->adlnOutputWiring.panel)display13TimingCapture("WEXPanelTimingFirmware",true);
+    if(self->adlnOutputWiring.panel){display13TimingCapture("WEXPanelTimingFirmware",true);display13PPSCapture(true);}
     uint8_t repaired[160];
     if(self->adlnOutputWiring.panel && !display13TimingPlausible(static_cast<const uint8_t *>(timing))) {
         uint32_t index=UINT32_MAX;
@@ -15057,6 +15098,8 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  display13PatternTick();
  display13CRCTick();
  display13TimingCapture("WEXPanelTimingLive",false);
+ display13PPSCapture(false);
+ display13PPS1Tick();
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();
  if(display13NoGamma && c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
   auto mode=reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+0x4A480);
@@ -15065,7 +15108,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
   uint32_t rec[4]={before,*mode,display13NoGammaCount,display13SamplerTicks};
   IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelNoGamma",rec,sizeof(rec));
  }
- const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2 || (display13CRCTest && !display13CRCDone);
+ const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2 || (display13CRCTest && !display13CRCDone) || (display13PPS1Restore && !display13PPS1Done);
  if(++display13SamplerTicks<(patternActive?400U:(display13ProbeEnabled||display13NoASSRFn||display13BLProbe||display13NoGamma)?120U:60U) && display13SamplerCall) {
   uint64_t deadline=0;clock_interval_to_deadline((display13SamplerTicks<6||patternActive)?1:5,kSecondScale,&deadline);
   thread_call_enter_delayed(display13SamplerCall,deadline);
@@ -15182,6 +15225,8 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
    display13Pattern=checkKernelArgument("-wex-panel-pattern");
    display13Fix2=checkKernelArgument("-wex-panel-fix2");
    display13CRCTest=checkKernelArgument("-wex-panel-crc");
+   display13PPS1Restore=checkKernelArgument("-wex-panel-pps1");
+   if(display13PPS1Restore){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PPS1StartNs);}
    if(display13CRCTest){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13CRCStartNs);display13CRCReadFn=&XE::display13PanelSinkCRC;}
    if(display13Fix2){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13Fix2StartNs);display13Fix2Fn=&XE::display13PanelFix2;}
    if(display13Pattern){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PatternStartNs);}
