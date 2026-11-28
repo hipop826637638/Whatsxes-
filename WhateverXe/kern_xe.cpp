@@ -15208,6 +15208,35 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
  if(edpAudit)display13TimingCapture("WEXPanelTimingPreLightUp",true);
  if(edpAudit && !IORegistryEntry::getRegistryRoot()->getProperty("WEXPanelDPCDWidePre"))display13PanelDPCDDump("WEXPanelDPCDWidePre");
  if(edpAudit)display13PanelStateCapture(preDPCD,preMMIO);
+ // Opt-in -wex-panel-cycle: the firmware never interrupted the panel's
+ // link; native retrains it with panel VDD left on. Some OLED TCONs only
+ // resume live display after a full power sequence. Before the first
+ // native light-up, drop panel power (PP_CONTROL bits 0/2/3), wait for
+ // PP_STATUS off plus the T12 power-cycle delay, then let LightUpEDP do
+ // the cold sequence (VDD on, train, backlight) itself.
+ {
+  static bool cycled {};
+  auto &c=display13FBPower;
+  if(edpAudit && !cycled && checkKernelArgument("-wex-panel-cycle") && c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
+   cycled=true;
+   const auto va=c.map->getVirtualAddress();
+   auto r=[&](uint32_t o)->volatile uint32_t &{return *reinterpret_cast<volatile uint32_t *>(va+o);};
+   uint32_t rec[8]={1,r(0xC7200),r(0xC7204),0,0,0,0,0};
+   if(rec[1]!=UINT32_MAX && rec[2]!=UINT32_MAX) {
+    r(0xC7204)=rec[2]&~0xDU;
+    unsigned ms=0;
+    while(ms<2000 && (r(0xC7200)&0x80000000U)){IOSleep(10);ms+=10;}
+    rec[3]=r(0xC7200);rec[4]=ms;
+    // Wait out any power-cycle sequence still running (PP_STATUS bit27),
+    // then a conservative 600 ms T12.
+    unsigned extra=0;
+    while(extra<2000 && (r(0xC7200)&0x08000000U)){IOSleep(10);extra+=10;}
+    IOSleep(600);
+    rec[5]=extra;rec[6]=r(0xC7200);rec[7]=r(0xC7204);
+   }
+   IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelCycle",rec,sizeof(rec));
+  }
+ }
  const auto result=wrapADLSLightUpEDP(controller,fb,path,timing);
  if(edpAudit) {
   uint8_t postDPCD[104] {};uint32_t postMMIO[12] {};

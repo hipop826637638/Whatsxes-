@@ -165,5 +165,6 @@
   "-wex-panel-nodsc": [],
   "-wex-panel-crc": [],
   "-wex-panel-pps1": [],
-  "-wex-panel-oui": []
+  "-wex-panel-oui": [],
+  "-wex-panel-cycle": []
 }
