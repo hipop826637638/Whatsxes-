@@ -3930,6 +3930,74 @@ extern "C" __attribute__((naked, used)) void tglGuCDMAWriteBridge() {
 		"jmpq *_tglGuCDMAWriteResume(%rip)\n");
 }
 
+// Opt-in -wex-i2c-trace (touchpad diagnostic): route VoodooI2C's controller
+// driver probe/start/getBusConfig/initialiseBus/startI2CInterrupt and record,
+// per LPSS controller (0 = 8086:51E8, 1 = 8086:51E9), calls and results in
+// WEXI2CTrace. VoodooI2C's own IOLog does not survive early boot here.
+static const char *pathVoodooI2C[] {"/Library/Extensions/VoodooI2C.kext/Contents/MacOS/VoodooI2C"};
+static KernelPatcher::KextInfo kextVoodooI2C {"com.alexandred.VoodooI2C",pathVoodooI2C,arrsize(pathVoodooI2C),{},{},KernelPatcher::KextInfo::Unloaded};
+static uint32_t vi2cTrace[3][8] {};static uint32_t vi2cRoutes {};
+static mach_vm_address_t vi2cOrgProbe {},vi2cOrgStart {},vi2cOrgBus {},vi2cOrgInit {},vi2cOrgIrq {};
+static unsigned vi2cIndexFromNub(IOService *nub) {
+ auto ctl=nub?nub->getProvider():nullptr;
+ auto pci=ctl?OSDynamicCast(IOPCIDevice,ctl->getProvider()):nullptr;
+ if(!pci)return 2;
+ const auto dev=pci->configRead16(2);
+ return dev==0x51E8?0:dev==0x51E9?1:2;
+}
+static void vi2cPublish() {
+ auto root=IORegistryEntry::getRegistryRoot();
+ root->setProperty("WEXI2CTrace",vi2cTrace,sizeof(vi2cTrace));
+ root->setProperty("WEXI2CTraceRoutes",vi2cRoutes,32);
+}
+static void *vi2cProbe(void *that,IOService *provider,SInt32 *score) {
+ const auto i=vi2cIndexFromNub(provider);
+ auto r=reinterpret_cast<void *(*)(void *,IOService *,SInt32 *)>(vi2cOrgProbe)(that,provider,score);
+ ++vi2cTrace[i][0];if(r)++vi2cTrace[i][1];vi2cTrace[i][7]|=1;vi2cPublish();
+ return r;
+}
+static bool vi2cStart(void *that,IOService *provider) {
+ const auto i=vi2cIndexFromNub(provider);
+ vi2cTrace[i][7]|=2;vi2cPublish();
+ const bool r=reinterpret_cast<bool (*)(void *,IOService *)>(vi2cOrgStart)(that,provider);
+ ++vi2cTrace[i][2];if(r)++vi2cTrace[i][3];vi2cTrace[i][7]|=r?0x100:0x200;vi2cPublish();
+ return r;
+}
+static IOReturn vi2cBus(void *that) {
+ const auto i=vi2cIndexFromNub(static_cast<IOService *>(that)->getProvider());
+ const auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgBus)(that);
+ vi2cTrace[i][4]=r;vi2cTrace[i][7]|=4;vi2cPublish();return r;
+}
+static IOReturn vi2cInit(void *that) {
+ const auto i=vi2cIndexFromNub(static_cast<IOService *>(that)->getProvider());
+ const auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgInit)(that);
+ vi2cTrace[i][5]=r;vi2cTrace[i][7]|=8;vi2cPublish();return r;
+}
+static IOReturn vi2cIrq(void *that) {
+ const auto i=vi2cIndexFromNub(static_cast<IOService *>(that)->getProvider());
+ const auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgIrq)(that);
+ vi2cTrace[i][6]=r;vi2cTrace[i][7]|=0x10;vi2cPublish();return r;
+}
+static void vi2cRoute(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ struct {const char *symbol;mach_vm_address_t to;mach_vm_address_t *org;} routes[] {
+  {"__ZN25VoodooI2CControllerDriver5probeEP9IOServicePi",reinterpret_cast<mach_vm_address_t>(vi2cProbe),&vi2cOrgProbe},
+  {"__ZN25VoodooI2CControllerDriver5startEP9IOService",reinterpret_cast<mach_vm_address_t>(vi2cStart),&vi2cOrgStart},
+  {"__ZN25VoodooI2CControllerDriver12getBusConfigEv",reinterpret_cast<mach_vm_address_t>(vi2cBus),&vi2cOrgBus},
+  {"__ZN25VoodooI2CControllerDriver13initialiseBusEv",reinterpret_cast<mach_vm_address_t>(vi2cInit),&vi2cOrgInit},
+  {"__ZN25VoodooI2CControllerDriver17startI2CInterruptEv",reinterpret_cast<mach_vm_address_t>(vi2cIrq),&vi2cOrgIrq},
+ };
+ for(unsigned k=0;k<arrsize(routes);++k) {
+  const auto at=patcher.solveSymbol<mach_vm_address_t>(index,routes[k].symbol,address,size);
+  if(!at || patcher.getError()!=KernelPatcher::Error::NoError){patcher.clearError();continue;}
+  const auto org=patcher.routeFunction(at,routes[k].to,true);
+  if(!org || patcher.getError()!=KernelPatcher::Error::NoError){patcher.clearError();continue;}
+  *routes[k].org=org;vi2cRoutes|=1U<<k;
+ }
+ vi2cPublish();
+}
+static void vi2cOnLoad(void *,KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(index!=KernelPatcher::KextInfo::Unloaded && index==kextVoodooI2C.loadIndex)vi2cRoute(patcher,index,address,size);
+}
 static bool display13I2CNubPublished(void *,void *,IOService *,IONotifier *);
 void XE::init() {
     callbackXE = this;
@@ -3938,6 +4006,7 @@ void XE::init() {
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
     lilu.onKextLoadForce(&kextIntelTGL);
     lilu.onKextLoadForce(&kextIntelTGLFb);
+    if(checkKernelArgument("-wex-i2c-trace"))lilu.onKextLoadForce(&kextVoodooI2C,1,vi2cOnLoad,nullptr);
 }
 
 void XE::selectProfile(const XELP::Profile &profile) {
