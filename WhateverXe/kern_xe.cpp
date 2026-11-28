@@ -15079,6 +15079,40 @@ static uint32_t display13ProbeCurrent() {
  return step>7?7:step;
 }
 static uint32_t display13SamplerRing[64*12] {};
+// ASUS UX7602ZM touchpad diagnostic (read-only): LPSS I2C controllers
+// 8086:51E8 (I2C0, touchscreen, works) and 8086:51E9 (I2C1, touchpad,
+// VoodooI2C controller driver rejects it). Per controller: device id,
+// COMMAND, BAR0 lo/hi, PMCSR, then MMIO via the cached BAR: DW_IC_COMP_TYPE
+// (0xFC, expect 0x44570140), COMP_PARAM_1 (0xF4), IC_ENABLE (0x6C), LPSS
+// private CLOCK_PARAMS (0x200), RESETS (0x204), REMAP lo/hi (0x240/0x244).
+static void display13I2CProbe() {
+ uint32_t rec[2][12] {};
+ auto match=IOService::serviceMatching("IOPCIDevice");
+ auto it=match?IOService::getMatchingServices(match):nullptr;
+ if(match)match->release();
+ if(!it)return;
+ while(auto obj=it->getNextObject()) {
+  auto pci=OSDynamicCast(IOPCIDevice,obj);
+  if(!pci || pci->configRead16(0)!=0x8086)continue;
+  const auto dev=pci->configRead16(2);
+  if(dev!=0x51E8 && dev!=0x51E9)continue;
+  auto &r=rec[dev==0x51E9];
+  r[0]=dev;r[1]=pci->configRead16(4);r[2]=pci->configRead32(0x10);r[3]=pci->configRead32(0x14);r[4]=pci->configRead32(0x84);
+  for(unsigned i=5;i<12;++i)r[i]=0xDEADBEEF;
+  if(pci->getDeviceMemoryCount()) {
+   if(auto map=pci->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache)) {
+    const auto va=map->getVirtualAddress();
+    if(va && map->getLength()>=0x248) {
+     auto rd=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(va+o);};
+     r[5]=rd(0xFC);r[6]=rd(0xF4);r[7]=rd(0x6C);r[8]=rd(0x200);r[9]=rd(0x204);r[10]=rd(0x240);r[11]=rd(0x244);
+    }
+    map->release();
+   }
+  }
+ }
+ it->release();
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXI2CProbe",rec,sizeof(rec));
+}
 static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  auto &c=display13FBPower;auto &q=display13FBIRQ;
  if(c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
@@ -15106,6 +15140,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  display13TimingCapture("WEXPanelTimingLive",false);
  display13PPSCapture(false);
  display13PPS1Tick();
+ if(display13SamplerTicks==10 || display13SamplerTicks==30)display13I2CProbe();
  if(display13DPCDDumpFn && (display13SamplerTicks==20 || display13SamplerTicks==40))display13DPCDDumpFn("WEXPanelDPCDWideLive");
  if(display13OUIFn && (display13SamplerTicks<2 || (display13OUITest && !display13OUIDone)))display13OUIFn();
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();
