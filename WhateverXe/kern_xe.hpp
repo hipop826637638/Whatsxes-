@@ -141,6 +141,7 @@ private:
  static void display13PanelFix2();
  static bool display13PanelSinkCRC(uint8_t *out);
  static void display13PanelOUI();
+ static void display13PanelDPCDDump(const char *name);
  static uint32_t wrapADLSPanelBacklight(void *controller,uint32_t brightness);
  static void wrapADLSPanelPWMEnable(void *access);
     mach_vm_address_t orgADLSPowerPG {};

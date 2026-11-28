@@ -4820,7 +4820,10 @@ static Display13FBPowerContext display13FBPower;
 static const uint32_t display13TimingRegList[]={0x60000,0x60004,0x60008,0x6000C,0x60010,0x60014,0x60028,0x6001C,
  0x60400,0x60404,0x60410,0x60030,0x60034,0x60040,0x60044,0x6007C,0x60540,0x64000,0x70008,0x70030,
  0x70180,0x70188,0x70190,0x68180,0x68170,0x68174,0x68280,0x68270,0x68274,0x78000,0x78004,
- 0x164280,0x164284,0x164288,0x46010,0x46014};
+ 0x164280,0x164284,0x164288,0x46010,0x46014,
+ // Appended: VIDEO_DIP_CTL, PSR/PSR2 control/status, PSR2 manual track,
+ // ALPM (transcoder A) - firmware vs native packet/self-refresh state.
+ 0x60200,0x60800,0x60840,0x60900,0x60940,0x60950,0x60954,0x60938};
 // Both panel power sequencers and backlight controllers (ADL-P supports
 // dual eDP: PPS 0/1 at 0xC7200/0xC7300, BLC 0/1 at 0xC8250/0xC8350) plus
 // UTIL_PIN_CTL. Firmware copy taken at the first native SetMode; the live
@@ -15011,6 +15014,7 @@ static void display13PatternTick() {
 // pixels; anything else means the stream is corrupted on the way.
 static bool display13OUITest {},display13OUIDone {};static uint64_t display13OUIStartNs {};
 static void (*display13OUIFn)() {};
+static void (*display13DPCDDumpFn)(const char *) {};
 static bool display13CRCTest {},display13CRCDone {};static uint64_t display13CRCStartNs {};
 static uint32_t display13CRCSaved[2] {};static bool display13CRCHaveSaved {};
 static uint8_t display13CRCRec[6][8] {};static uint32_t display13CRCCaptured {};
@@ -15102,6 +15106,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  display13TimingCapture("WEXPanelTimingLive",false);
  display13PPSCapture(false);
  display13PPS1Tick();
+ if(display13DPCDDumpFn && (display13SamplerTicks==20 || display13SamplerTicks==40))display13DPCDDumpFn("WEXPanelDPCDWideLive");
  if(display13OUIFn && (display13SamplerTicks<2 || (display13OUITest && !display13OUIDone)))display13OUIFn();
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();
  if(display13NoGamma && c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
@@ -15201,6 +15206,7 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
  }
  uint8_t preDPCD[104] {};uint32_t preMMIO[12] {};
  if(edpAudit)display13TimingCapture("WEXPanelTimingPreLightUp",true);
+ if(edpAudit && !IORegistryEntry::getRegistryRoot()->getProperty("WEXPanelDPCDWidePre"))display13PanelDPCDDump("WEXPanelDPCDWidePre");
  if(edpAudit)display13PanelStateCapture(preDPCD,preMMIO);
  const auto result=wrapADLSLightUpEDP(controller,fb,path,timing);
  if(edpAudit) {
@@ -15233,6 +15239,7 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
    display13CRCTest=checkKernelArgument("-wex-panel-crc");
    display13PPS1Restore=checkKernelArgument("-wex-panel-pps1");
    display13OUIFn=&XE::display13PanelOUI;
+   display13DPCDDumpFn=&XE::display13PanelDPCDDump;
    display13OUITest=checkKernelArgument("-wex-panel-oui");
    if(display13OUITest){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13OUIStartNs);}
    if(display13PPS1Restore){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PPS1StartNs);}
@@ -15612,6 +15619,36 @@ void XE::display13PanelOUI() {
  rec[39]=aux;
  auto root=IORegistryEntry::getRegistryRoot();
  if(rec[15] || !root->getProperty("WEXPanelOUI") || !display13OUITest || display13OUIDone)root->setProperty(rec[15]?"WEXPanelOUIWrite":"WEXPanelOUI",rec,sizeof(rec));
+}
+// Read-only wide sink dump: 0x100-0x1FF (link/eDP config written by the
+// source), 0x300-0x3FF (source-specific incl. Intel HDR TCON), 0x600-0x60F,
+// 0x700-0x7FF (eDP display control), 0x2000-0x200F (ESI). 800 bytes.
+void XE::display13PanelDPCDDump(const char *name) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ if(!s->display13FramebufferRequested || !s->adlnOutputWiring.panel || !c.lock || !c.map)return;
+ const auto ddi=s->firmwarePorts.panel.ddi;
+ auto port=ddi<2 && s->tglPortByDDI ? reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi) : nullptr;
+ if(!port)return;
+ bool pg=false,aux=false;
+ port->retain();
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};pg=display13PanelPowerReference(true);if(pg)aux=c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete;}
+ IOLockUnlock(c.lock);
+ if(aux) {
+  auto buf=static_cast<uint8_t *>(IOMalloc(800));
+  if(buf) {
+   memset(buf,0xEE,800);
+   unsigned o=0;
+   const auto block=[&](uint32_t base,unsigned len){for(unsigned i=0;i<len;i+=16,o+=16)wrapDisplay13ReadAUX(port,base+i,buf+o,16);};
+   block(0x100,256);block(0x300,256);block(0x600,16);block(0x700,256);block(0x2000,16);
+   IORegistryEntry::getRegistryRoot()->setProperty(name,buf,800);
+   IOFree(buf,800);
+  }
+ }
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};if(aux)c.bridge.putAUX(io,ddi);if(pg)display13PanelPowerReference(false);}
+ IOLockUnlock(c.lock);
+ port->release();
 }
 void XE::display13PanelFix2() {
  auto s=callbackXE;auto &c=display13FBPower;
