@@ -3930,6 +3930,7 @@ extern "C" __attribute__((naked, used)) void tglGuCDMAWriteBridge() {
 		"jmpq *_tglGuCDMAWriteResume(%rip)\n");
 }
 
+static bool display13I2CNubPublished(void *,void *,IOService *,IONotifier *);
 void XE::init() {
     callbackXE = this;
     // Register notifications before Lilu closes registration. Actual family
@@ -4455,6 +4456,12 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
 }
 
 void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
+	// Touchpad diagnostic (read-only): record LPSS I2C controller state as
+	// each VoodooI2C controller nub is first published.
+	if(auto m=IOService::serviceMatching("VoodooI2CControllerNub")) {
+		IOService::addMatchingNotification(gIOFirstPublishNotification,m,display13I2CNubPublished,nullptr,nullptr,0);
+		m->release();
+	}
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
@@ -15085,6 +15092,58 @@ static uint32_t display13SamplerRing[64*12] {};
 // COMMAND, BAR0 lo/hi, PMCSR, then MMIO via the cached BAR: DW_IC_COMP_TYPE
 // (0xFC, expect 0x44570140), COMP_PARAM_1 (0xF4), IC_ENABLE (0x6C), LPSS
 // private CLOCK_PARAMS (0x200), RESETS (0x204), REMAP lo/hi (0x240/0x244).
+// Touchpad diagnostic: controller state at the moment VoodooI2C publishes
+// each controller nub (i.e. what its controller-driver probe sees), and an
+// opt-in -wex-i2c-reprobe that re-runs IOKit matching on a controller nub
+// left without a driver, 12 sampler ticks after panel light-up.
+static uint32_t display13I2CNubRec[2][8] {};
+static void display13I2CReadPCI(IOPCIDevice *pci,uint32_t *r) {
+ r[0]=pci->configRead16(2);r[1]=pci->configRead16(4);r[2]=pci->configRead32(0x10);r[3]=pci->configRead32(0x84);
+ r[4]=0xDEADBEEF;r[5]=0xDEADBEEF;
+ if(pci->getDeviceMemoryCount()) {
+  if(auto map=pci->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache)) {
+   const auto va=map->getVirtualAddress();
+   if(va && map->getLength()>=0x100){r[4]=*reinterpret_cast<volatile uint32_t *>(va+0xFC);r[5]=*reinterpret_cast<volatile uint32_t *>(va+0x6C);}
+   map->release();
+  }
+ }
+ uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);r[6]=uint32_t(ns/1000000);
+}
+static IOPCIDevice *display13I2CNubPCI(IOService *nub) {
+ auto ctl=nub?nub->getProvider():nullptr;
+ return ctl?OSDynamicCast(IOPCIDevice,ctl->getProvider()):nullptr;
+}
+static bool display13I2CNubPublished(void *,void *,IOService *nub,IONotifier *) {
+ auto pci=display13I2CNubPCI(nub);
+ if(!pci || pci->configRead16(0)!=0x8086)return true;
+ const auto dev=pci->configRead16(2);
+ if(dev!=0x51E8 && dev!=0x51E9)return true;
+ auto r=display13I2CNubRec[dev==0x51E9];
+ display13I2CReadPCI(pci,r);r[7]=1;
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXI2CNubPublish",display13I2CNubRec,sizeof(display13I2CNubRec));
+ return true;
+}
+static void display13I2CReprobe(bool act) {
+ auto match=IOService::serviceMatching("VoodooI2CControllerNub");
+ auto it=match?IOService::getMatchingServices(match):nullptr;
+ if(match)match->release();
+ if(!it)return;
+ uint32_t rec[2][8] {};
+ while(auto obj=it->getNextObject()) {
+  auto nub=OSDynamicCast(IOService,obj);
+  auto pci=display13I2CNubPCI(nub);
+  if(!pci || pci->configRead16(0)!=0x8086)continue;
+  const auto dev=pci->configRead16(2);
+  if(dev!=0x51E8 && dev!=0x51E9)continue;
+  auto r=rec[dev==0x51E9];
+  display13I2CReadPCI(pci,r);
+  const bool driver=nub->getChildEntry(gIOServicePlane)!=nullptr;
+  r[7]=driver?2:0;
+  if(act && !driver){nub->registerService();r[7]|=4;}
+ }
+ it->release();
+ IORegistryEntry::getRegistryRoot()->setProperty(act?"WEXI2CReprobe":"WEXI2CReprobeAfter",rec,sizeof(rec));
+}
 static void display13I2CProbe() {
  uint32_t rec[2][12] {};
  auto match=IOService::serviceMatching("IOPCIDevice");
@@ -15141,6 +15200,8 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  display13PPSCapture(false);
  display13PPS1Tick();
  if(display13SamplerTicks==10 || display13SamplerTicks==30)display13I2CProbe();
+ if(display13SamplerTicks==12 && checkKernelArgument("-wex-i2c-reprobe"))display13I2CReprobe(true);
+ if(display13SamplerTicks==20)display13I2CReprobe(false);
  if(display13DPCDDumpFn && (display13SamplerTicks==20 || display13SamplerTicks==40))display13DPCDDumpFn("WEXPanelDPCDWideLive");
  if(display13OUIFn && (display13SamplerTicks<2 || (display13OUITest && !display13OUIDone)))display13OUIFn();
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();

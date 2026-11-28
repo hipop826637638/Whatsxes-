@@ -166,5 +166,6 @@
   "-wex-panel-crc": [],
   "-wex-panel-pps1": [],
   "-wex-panel-oui": [],
-  "-wex-panel-cycle": []
+  "-wex-panel-cycle": [],
+  "-wex-i2c-reprobe": []
 }
