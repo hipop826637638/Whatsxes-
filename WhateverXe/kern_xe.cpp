@@ -15009,6 +15009,8 @@ static void display13PatternTick() {
 // R/Cr G/Y B/Cb) is captured once. Consistent per-channel CRCs (red's G/B
 // equal black's, red's R equals white's) prove the panel receives exact
 // pixels; anything else means the stream is corrupted on the way.
+static bool display13OUITest {},display13OUIDone {};static uint64_t display13OUIStartNs {};
+static void (*display13OUIFn)() {};
 static bool display13CRCTest {},display13CRCDone {};static uint64_t display13CRCStartNs {};
 static uint32_t display13CRCSaved[2] {};static bool display13CRCHaveSaved {};
 static uint8_t display13CRCRec[6][8] {};static uint32_t display13CRCCaptured {};
@@ -15100,6 +15102,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  display13TimingCapture("WEXPanelTimingLive",false);
  display13PPSCapture(false);
  display13PPS1Tick();
+ if(display13OUIFn && (display13SamplerTicks<2 || (display13OUITest && !display13OUIDone)))display13OUIFn();
  if(display13Fix2 && display13Fix2Fn)display13Fix2Fn();
  if(display13NoGamma && c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
   auto mode=reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+0x4A480);
@@ -15108,7 +15111,7 @@ static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
   uint32_t rec[4]={before,*mode,display13NoGammaCount,display13SamplerTicks};
   IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelNoGamma",rec,sizeof(rec));
  }
- const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2 || (display13CRCTest && !display13CRCDone) || (display13PPS1Restore && !display13PPS1Done);
+ const bool patternActive=(display13Pattern && !display13PatternDone) || display13Fix2 || (display13CRCTest && !display13CRCDone) || (display13PPS1Restore && !display13PPS1Done) || (display13OUITest && !display13OUIDone);
  if(++display13SamplerTicks<(patternActive?400U:(display13ProbeEnabled||display13NoASSRFn||display13BLProbe||display13NoGamma)?120U:60U) && display13SamplerCall) {
   uint64_t deadline=0;clock_interval_to_deadline((display13SamplerTicks<6||patternActive)?1:5,kSecondScale,&deadline);
   thread_call_enter_delayed(display13SamplerCall,deadline);
@@ -15145,6 +15148,9 @@ void XE::display13PanelStateCapture(uint8_t *dpcd,uint32_t *mmio) {
   // decompressing while native sends an uncompressed stream), then rereads.
   wrapDisplay13ReadAUX(port,0x060,dpcd+96,1);wrapDisplay13ReadAUX(port,0x160,dpcd+97,1);
   dpcd[98]=dpcd[97];dpcd[99]=0xEE;
+  // Source OUI (0x300-0x302) as found: Samsung OLED TCONs key the Intel
+  // HDR/backlight interface on the Intel OUI 00-AA-01 written by firmware.
+  wrapDisplay13ReadAUX(port,0x300,dpcd+100,3);
   if(checkKernelArgument("-wex-panel-nodsc") && (dpcd[97]&1)) {
    uint8_t v=uint8_t(dpcd[97]&~1U);dpcd[99]=uint8_t(wrapDisplay13WriteAUX(port,0x160,&v,1));
    wrapDisplay13ReadAUX(port,0x160,dpcd+98,1);
@@ -15193,12 +15199,12 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
   IORegistryEntry::getRegistryRoot()->setProperty("WEXLightUpEDPModes",modes,sizeof(modes));
   if(object) {audit[21]=Display13FBMemory::field<uint32_t>(fb,0x4250);audit[22]=Display13FBMemory::field<uint32_t>(fb,0x4254);}
  }
- uint8_t preDPCD[100] {};uint32_t preMMIO[12] {};
+ uint8_t preDPCD[104] {};uint32_t preMMIO[12] {};
  if(edpAudit)display13TimingCapture("WEXPanelTimingPreLightUp",true);
  if(edpAudit)display13PanelStateCapture(preDPCD,preMMIO);
  const auto result=wrapADLSLightUpEDP(controller,fb,path,timing);
  if(edpAudit) {
-  uint8_t postDPCD[100] {};uint32_t postMMIO[12] {};
+  uint8_t postDPCD[104] {};uint32_t postMMIO[12] {};
   display13PanelStateCapture(postDPCD,postMMIO);
   auto r=IORegistryEntry::getRegistryRoot();
   if(!r->getProperty("WEXLightUpPreDPCD")) {
@@ -15226,6 +15232,9 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
    display13Fix2=checkKernelArgument("-wex-panel-fix2");
    display13CRCTest=checkKernelArgument("-wex-panel-crc");
    display13PPS1Restore=checkKernelArgument("-wex-panel-pps1");
+   display13OUIFn=&XE::display13PanelOUI;
+   display13OUITest=checkKernelArgument("-wex-panel-oui");
+   if(display13OUITest){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13OUIStartNs);}
    if(display13PPS1Restore){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PPS1StartNs);}
    if(display13CRCTest){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13CRCStartNs);display13CRCReadFn=&XE::display13PanelSinkCRC;}
    if(display13Fix2){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13Fix2StartNs);display13Fix2Fn=&XE::display13PanelFix2;}
@@ -15560,6 +15569,49 @@ bool XE::display13PanelSinkCRC(uint8_t *out) {
  IOLockUnlock(c.lock);
  port->release();
  return ok;
+}
+// Live source/sink OUI readout each call; opt-in -wex-panel-oui writes the
+// Intel source OUI once (30 s after light-up), waits 30 ms as Linux does,
+// then rewrites the current Intel HDR control (0x344), brightness (0x354,
+// 4 bytes) and VESA display control/mode (0x720/0x721) unchanged.
+void XE::display13PanelOUI() {
+ auto s=callbackXE;auto &c=display13FBPower;
+ if(!s->display13FramebufferRequested || !s->adlnOutputWiring.panel || !c.lock || !c.map)return;
+ const auto ddi=s->firmwarePorts.panel.ddi;
+ auto port=ddi<2 && s->tglPortByDDI ? reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi) : nullptr;
+ if(!port)return;
+ bool pg=false,aux=false;
+ port->retain();
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};pg=display13PanelPowerReference(true);if(pg)aux=c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete;}
+ IOLockUnlock(c.lock);
+ uint8_t rec[40] {};
+ if(aux) {
+  wrapDisplay13ReadAUX(port,0x300,rec,3);wrapDisplay13ReadAUX(port,0x400,rec+3,12);
+  uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
+  if(display13OUITest && !display13OUIDone && display13OUIStartNs && (ns-display13OUIStartNs)/1000000000ULL>=30) {
+   display13OUIDone=true;rec[15]=1;
+   static constexpr uint8_t intel[3]={0x00,0xAA,0x01};
+   uint8_t oui[3]={intel[0],intel[1],intel[2]};
+   rec[16]=uint8_t(wrapDisplay13WriteAUX(port,0x300,oui,3));
+   IOSleep(30);
+   uint8_t hdr=0,nits[4] {},dc[2] {};
+   wrapDisplay13ReadAUX(port,0x344,&hdr,1);wrapDisplay13ReadAUX(port,0x354,nits,4);wrapDisplay13ReadAUX(port,0x720,dc,2);
+   rec[17]=hdr;memcpy(rec+18,nits,4);memcpy(rec+22,dc,2);
+   rec[24]=uint8_t(wrapDisplay13WriteAUX(port,0x344,&hdr,1));
+   rec[25]=uint8_t(wrapDisplay13WriteAUX(port,0x354,nits,4));
+   rec[26]=uint8_t(wrapDisplay13WriteAUX(port,0x721,dc+1,1));
+   rec[27]=uint8_t(wrapDisplay13WriteAUX(port,0x720,dc,1));
+   wrapDisplay13ReadAUX(port,0x300,rec+28,3);
+  }
+ }
+ IOLockLock(c.lock);
+ {Display13FBPanelIO io{c.map};if(aux)c.bridge.putAUX(io,ddi);if(pg)display13PanelPowerReference(false);}
+ IOLockUnlock(c.lock);
+ port->release();
+ rec[39]=aux;
+ auto root=IORegistryEntry::getRegistryRoot();
+ if(rec[15] || !root->getProperty("WEXPanelOUI") || !display13OUITest || display13OUIDone)root->setProperty(rec[15]?"WEXPanelOUIWrite":"WEXPanelOUI",rec,sizeof(rec));
 }
 void XE::display13PanelFix2() {
  auto s=callbackXE;auto &c=display13FBPower;
