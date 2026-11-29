@@ -11,6 +11,7 @@
  *
  *   asuskbl probe         list matching HID interfaces
  *   asuskbl set <0-3>     set one level (0 off, 1 low, 2 medium, 3 high)
+ *   asuskbl color <c>     set the colour (RRGGBB or a name), remembered
  *   asuskbl daemon        per-user agent: F7 cycles off/low/medium/high,
  *                         remembers the level, re-applies it at start, after
  *                         wake and when the keyboard re-enumerates
@@ -27,12 +28,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static const int kVendorASUS = 0x0B05, kVendorPage = 0xFF31, kReportID = 0x5A;
 static const CGKeyCode kKeyF7 = 98;
 static IOHIDManagerRef gHID;
 static int gLevel = 2;
+static uint32_t gColor = 0xFEFFFF; /* white; #FFFFFF renders yellowish on this keyboard */
 
 static void setMatch(IOHIDManagerRef m) {
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -68,8 +71,9 @@ static IOReturn sendReport(IOHIDDeviceRef dev, const uint8_t *data, size_t len) 
 
 static int applyLevel(int level, int verbose) {
     static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.'};
-    static const uint8_t white0[] = {0x5C, 0xA0, 0x00, 0x00, 0xFE, 0xFF, 0xFF};
-    static const uint8_t white1[] = {0x5C, 0xA5, 0x00, 0x00, 0xFE, 0xFF, 0xFF};
+    const uint8_t r = (uint8_t)(gColor >> 16), g = (uint8_t)(gColor >> 8), b = (uint8_t)gColor;
+    const uint8_t white0[] = {0x5C, 0xA0, 0x00, 0x00, r, g, b};
+    const uint8_t white1[] = {0x5C, 0xA5, 0x00, 0x00, r, g, b};
     const uint8_t bright[] = {0x5A, 0xBA, 0xC5, 0xC4, (uint8_t)level};
     CFSetRef devs = IOHIDManagerCopyDevices(gHID);
     CFIndex n = devs ? CFSetGetCount(devs) : 0;
@@ -82,7 +86,7 @@ static int applyLevel(int level, int verbose) {
             IOReturn r1 = sendRaw(list[i], white0, sizeof(white0));
             IOReturn r2 = sendRaw(list[i], white1, sizeof(white1));
             IOReturn r3 = sendRaw(list[i], bright, sizeof(bright));
-            if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, white 0x%x/0x%x, level %d 0x%x\n", (long)i, r0, r1, r2, level, r3);
+            if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, colour %06x 0x%x/0x%x, level %d 0x%x\n", (long)i, r0, (unsigned)gColor, r1, r2, level, r3);
             if (r3 == kIOReturnSuccess) ok = 1;
         }
         free(list);
@@ -105,9 +109,29 @@ static void saveLevel(void) {
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &gLevel);
     CFPreferencesSetAppValue(CFSTR("level"), n, kApp); CFPreferencesAppSynchronize(kApp); CFRelease(n);
 }
+static void saveColor(void) {
+    int c = (int)gColor; CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &c);
+    CFPreferencesSetAppValue(CFSTR("color"), n, kApp); CFPreferencesAppSynchronize(kApp); CFRelease(n);
+}
+/* Re-read on every apply so `asuskbl color` / `set` from Terminal reach the
+ * running daemon's next key press or wake. */
 static void loadLevel(void) {
+    CFPreferencesAppSynchronize(kApp);
     Boolean ok = false; CFIndex v = CFPreferencesGetAppIntegerValue(CFSTR("level"), kApp, &ok);
     gLevel = (ok && v >= 0 && v <= 3) ? (int)v : 2;
+    ok = false; CFIndex c = CFPreferencesGetAppIntegerValue(CFSTR("color"), kApp, &ok);
+    gColor = (ok && c >= 0 && c <= 0xFFFFFF) ? (uint32_t)c : 0xFEFFFF;
+}
+static int parseColor(const char *arg, uint32_t *out) {
+    static const struct { const char *name; uint32_t rgb; } named[] = {
+        {"white",0xFEFFFF},{"red",0xFF0000},{"green",0x00FF00},{"blue",0x0000FF},{"cyan",0x00FFFF},
+        {"magenta",0xFF00FF},{"yellow",0xFFFF00},{"orange",0xFF8000},{"pink",0xFF4080},{"purple",0x8000FF},{"gold",0xFFB000}};
+    for (size_t i = 0; i < sizeof(named)/sizeof(named[0]); ++i) if (!strcasecmp(arg, named[i].name)) { *out = named[i].rgb; return 1; }
+    if (arg[0] == '#') ++arg;
+    char *end = NULL; unsigned long v = strtoul(arg, &end, 16);
+    if (strlen(arg) != 6 || !end || *end || v > 0xFFFFFF) return 0;
+    *out = (v == 0xFFFFFF) ? 0xFEFFFF : (uint32_t)v;
+    return 1;
 }
 
 static CFMachPortRef gTap;
@@ -116,12 +140,12 @@ static CGEventRef onKey(CGEventTapProxy proxy, CGEventType type, CGEventRef ev, 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { CGEventTapEnable(gTap, true); return ev; }
     if (CGEventGetIntegerValueField(ev, kCGKeyboardEventKeycode) != kKeyF7) return ev;
     if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(ev, kCGKeyboardEventAutorepeat)) {
-        gLevel = (gLevel + 1) % 4; applyLevel(gLevel, 0); saveLevel();
+        loadLevel(); gLevel = (gLevel + 1) % 4; applyLevel(gLevel, 0); saveLevel();
     }
     return NULL; /* swallow F7 */
 }
 
-static void reapply(CFRunLoopTimerRef t, void *info) { (void)t; (void)info; applyLevel(gLevel, 0); }
+static void reapply(CFRunLoopTimerRef t, void *info) { (void)t; (void)info; loadLevel(); applyLevel(gLevel, 0); }
 static void reapplySoon(double seconds) {
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + seconds, 0, 0, 0, reapply, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopCommonModes); CFRelease(t);
@@ -168,7 +192,16 @@ int main(int argc, char **argv) {
         char *end = NULL; long v = strtol(argv[2], &end, 10);
         if (!end || *end || v < 0 || v > 3) { fprintf(stderr, "usage: asuskbl set <0-3>\n"); return 2; }
         if (openHID()) return 1;
-        return applyLevel((int)v, 1);
+        loadLevel(); gLevel = (int)v; saveLevel();
+        return applyLevel(gLevel, 1);
+    }
+    if (argc == 3 && !strcmp(argv[1], "color")) {
+        uint32_t c = 0;
+        if (!parseColor(argv[2], &c)) { fprintf(stderr, "usage: asuskbl color <RRGGBB | white red green blue cyan magenta yellow orange pink purple gold>\n"); return 2; }
+        if (openHID()) return 1;
+        loadLevel(); gColor = c; saveColor();
+        if (gLevel == 0) { gLevel = 2; saveLevel(); }
+        return applyLevel(gLevel, 1);
     }
     if (argc == 2 && !strcmp(argv[1], "daemon")) {
         if (openHID()) return 1;
@@ -188,6 +221,6 @@ int main(int argc, char **argv) {
         CFRunLoopRun();
         return 0;
     }
-    fprintf(stderr, "usage: asuskbl probe | asuskbl set <0-3> | asuskbl daemon\n");
+    fprintf(stderr, "usage: asuskbl probe | asuskbl set <0-3> | asuskbl color <RRGGBB|name> | asuskbl daemon\n");
     return 2;
 }
