@@ -1,0 +1,35 @@
+name: asuskbl helper build
+
+# Keyboard backlight helper for ASUS laptops running AsusSMC (writes the
+# LKSB SMC key; F7 cycles off/low/medium/high). See tools/asuskbl/asuskbl.c.
+
+on:
+  push:
+    paths:
+      - 'tools/asuskbl/**'
+      - '.github/workflows/asuskbl.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          set -e
+          mkdir -p out
+          clang -arch x86_64 -mmacosx-version-min=11.0 -O2 -Wall -Wextra -Werror \
+            -framework IOKit -framework CoreFoundation -framework ApplicationServices \
+            -o out/asuskbl tools/asuskbl/asuskbl.c
+          file out/asuskbl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asuskbl
+          path: out/asuskbl
