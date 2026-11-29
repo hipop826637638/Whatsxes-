@@ -54,19 +54,23 @@ static long intProp(IOHIDDeviceRef dev, CFStringRef key) {
     if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &x);
     return x;
 }
-/* Report buffers start with the report ID and are padded to the device's
- * feature report size (Linux uses 16; some keyboards declare 64). */
-static IOReturn sendReport(IOHIDDeviceRef dev, const uint8_t *data, size_t len) {
-    uint8_t buf[256] = {0}; long size = featureSize(dev);
-    memcpy(buf, data, len < (size_t)size ? len : (size_t)size);
-    return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, data[0], buf, size);
+/* UX7602ZM (0b05:8854, RGB): every command is a 64-byte SET_REPORT on
+ * feature report 0x5C (wValue 0x035C), whatever its first byte - facts from
+ * the zenauracore USB capture (github.com/Novaryu/zenauracore). The keyboard
+ * stays dark at any brightness until a colour is set; #FFFFFF renders
+ * yellowish, so white is #FEFFFF. */
+static IOReturn sendRaw(IOHIDDeviceRef dev, const uint8_t *data, size_t len) {
+    uint8_t buf[64] = {0};
+    memcpy(buf, data, len < sizeof(buf) ? len : sizeof(buf));
+    return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, 0x5C, buf, sizeof(buf));
 }
+static IOReturn sendReport(IOHIDDeviceRef dev, const uint8_t *data, size_t len) { return sendRaw(dev, data, len); }
 
 static int applyLevel(int level, int verbose) {
-    static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
-    static const uint8_t init5d[] = {0x5D, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
-    static const uint8_t init5e[] = {0x5E, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
-    const uint8_t set[] = {0x5A, 0xBA, 0xC5, 0xC4, (uint8_t)level};
+    static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.'};
+    static const uint8_t white0[] = {0x5C, 0xA0, 0x00, 0x00, 0xFE, 0xFF, 0xFF};
+    static const uint8_t white1[] = {0x5C, 0xA5, 0x00, 0x00, 0xFE, 0xFF, 0xFF};
+    const uint8_t bright[] = {0x5A, 0xBA, 0xC5, 0xC4, (uint8_t)level};
     CFSetRef devs = IOHIDManagerCopyDevices(gHID);
     CFIndex n = devs ? CFSetGetCount(devs) : 0;
     int ok = 0;
@@ -74,13 +78,12 @@ static int applyLevel(int level, int verbose) {
         IOHIDDeviceRef *list = calloc((size_t)n, sizeof(*list));
         CFSetGetValues(devs, (const void **)list);
         for (CFIndex i = 0; i < n; ++i) {
-            /* N-KEY keyboards also expect the LED report IDs initialised. */
-            sendReport(list[i], init5d, sizeof(init5d));
-            sendReport(list[i], init5e, sizeof(init5e));
-            IOReturn r1 = sendReport(list[i], init, sizeof(init));
-            IOReturn r2 = sendReport(list[i], set, sizeof(set));
-            if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, level 0x%x\n", (long)i, r1, r2);
-            if (r2 == kIOReturnSuccess) ok = 1;
+            IOReturn r0 = sendRaw(list[i], init, sizeof(init));
+            IOReturn r1 = sendRaw(list[i], white0, sizeof(white0));
+            IOReturn r2 = sendRaw(list[i], white1, sizeof(white1));
+            IOReturn r3 = sendRaw(list[i], bright, sizeof(bright));
+            if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, white 0x%x/0x%x, level %d 0x%x\n", (long)i, r0, r1, r2, level, r3);
+            if (r3 == kIOReturnSuccess) ok = 1;
         }
         free(list);
     }
