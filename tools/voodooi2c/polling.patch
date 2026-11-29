@@ -1,0 +1,115 @@
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp
+index 3c224e1..41cf20c 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.cpp
+@@ -232,7 +232,8 @@ void VoodooI2CControllerDriver::handleAbortI2C() {
+ 
+ void VoodooI2CControllerDriver::handleInterrupt(OSObject* target, void* refCon, IOService* nubDevice, int source) {
+     /* Direct interrupt context. Do NOT block the thread by memory allocation, IOLog, IOLockLock, command_gate->runAction, ... */
+-    nub->disableInterrupt(0);
++    if (!polling_mode)
++        nub->disableInterrupt(0);
+ 
+     UInt32 status, enabled;
+ 
+@@ -265,7 +266,9 @@ void VoodooI2CControllerDriver::handleInterrupt(OSObject* target, void* refCon,
+ 
+ wakeup:
+     if (((status & (DW_IC_INTR_TX_ABRT | DW_IC_INTR_STOP_DET)) || bus_device.message_error) && (bus_device.receive_outstanding == 0)) {
+-        command_gate->commandWakeup(&bus_device.command_complete);
++        transfer_complete = true;
++        if (!polling_mode)
++            command_gate->commandWakeup(&bus_device.command_complete);
+     } else if (bus_device.access_intr_mask_workaround) {
+         /* Workaround to trigger pending interrupt */
+         status = readRegister(DW_IC_INTR_MASK);
+@@ -274,7 +277,8 @@ wakeup:
+     }
+ 
+ exit:
+-    nub->enableInterrupt(0);
++    if (!polling_mode)
++        nub->enableInterrupt(0);
+ }
+ 
+ bool VoodooI2CControllerDriver::init(OSDictionary* properties) {
+@@ -325,8 +329,35 @@ IOReturn VoodooI2CControllerDriver::prepareTransferI2C(VoodooI2CControllerBusMes
+     bus_device.abort_source = 0;
+     bus_device.receive_outstanding = 0;
+ 
++    transfer_complete = false;
+     requestTransferI2C();
+ 
++    if (polling_mode) {
++        /* No usable interrupt: service the controller from this (gated)
++         * thread until the transfer completes, with the same 1 s limit. */
++        uint64_t now = 0, limit = 0;
++        clock_get_uptime(&now);
++        nanoseconds_to_absolutetime(1000000000, &limit);
++        limit += now;
++        int spins = 0;
++        while (!transfer_complete) {
++            handleInterrupt(this, nullptr, nullptr, 0);
++            if (transfer_complete)
++                break;
++            clock_get_uptime(&now);
++            if (now >= limit) {
++                IOLog("%s::%s Timeout waiting for polled transfer\n", getName(), bus_device.name);
++                initialiseBus();
++                return kIOReturnTimeout;
++            }
++            if (spins++ < 200)
++                IODelay(10);
++            else
++                IOSleep(1);
++        }
++        goto finished;
++    }
++
+     /*
+      * Sleep timeout to prevent the caller from deadlock :
+      *   10ms is required, for example, when reading the HID descriptor for the first time.
+@@ -342,6 +373,7 @@ IOReturn VoodooI2CControllerDriver::prepareTransferI2C(VoodooI2CControllerBusMes
+         return kIOReturnTimeout;
+     }
+ 
++finished:
+     /*
+      * We must disable the adapter before returning and signalling the end
+      * of the current transfer. Otherwise the hardware might continue
+@@ -855,12 +887,18 @@ IOReturn VoodooI2CControllerDriver::startI2CInterrupt() {
+     if (is_interrupt_registered) {
+         return kIOReturnStillOpen;
+     }
++    if (polling_mode) {
++        return kIOReturnSuccess;
++    }
+     IOReturn ret = nub->registerInterrupt(0, this, OSMemberFunctionCast(IOInterruptAction, this, &VoodooI2CControllerDriver::handleInterrupt), 0);
+     if (ret == kIOReturnSuccess) {
+         nub->enableInterrupt(0);
+         is_interrupt_registered = true;
+     } else {
+-        IOLog("%s::%s::Could not register I2C interrupt\n", getName(), bus_device.name);
++        IOLog("%s::%s::Could not register I2C interrupt (0x%x), polling the controller instead\n", getName(), bus_device.name, ret);
++        polling_mode = true;
++        setProperty("VoodooI2CPollingMode", kOSBooleanTrue);
++        ret = kIOReturnSuccess;
+     }
+     return ret;
+ }
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.hpp b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.hpp
+index f1b4d3e..571da98 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.hpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CController/VoodooI2CControllerDriver.hpp
+@@ -150,6 +150,11 @@ class EXPORT VoodooI2CControllerDriver : public IOService {
+     IOWorkLoop* work_loop = nullptr;
+     IOLock* i2c_bus_lock = nullptr;
+     bool is_interrupt_registered = false;
++    /* Set when the controller's interrupt cannot be registered (for example
++     * a legacy INTx GSI beyond the IO-APIC vectors macOS exposes); transfers
++     * then poll the controller's interrupt status instead. */
++    bool polling_mode = false;
++    bool transfer_complete = false;
+ 
+     /* Request a 32-bit value property from this service or any parent in the
+      * IOService tree.
