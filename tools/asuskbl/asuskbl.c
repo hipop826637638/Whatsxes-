@@ -44,14 +44,28 @@ static void setMatch(IOHIDManagerRef m) {
     CFRelease(v); CFRelease(p); CFRelease(d);
 }
 
+static long featureSize(IOHIDDeviceRef dev) {
+    long size = 0; CFTypeRef v = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDMaxFeatureReportSizeKey));
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &size);
+    return (size >= 16 && size <= 256) ? size : 16;
+}
+static long intProp(IOHIDDeviceRef dev, CFStringRef key) {
+    long x = -1; CFTypeRef v = IOHIDDeviceGetProperty(dev, key);
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &x);
+    return x;
+}
+/* Report buffers start with the report ID and are padded to the device's
+ * feature report size (Linux uses 16; some keyboards declare 64). */
 static IOReturn sendReport(IOHIDDeviceRef dev, const uint8_t *data, size_t len) {
-    uint8_t buf[16] = {0};
-    memcpy(buf, data, len < sizeof(buf) ? len : sizeof(buf));
-    return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, kReportID, buf, sizeof(buf));
+    uint8_t buf[256] = {0}; long size = featureSize(dev);
+    memcpy(buf, data, len < (size_t)size ? len : (size_t)size);
+    return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, data[0], buf, size);
 }
 
 static int applyLevel(int level, int verbose) {
     static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
+    static const uint8_t init5d[] = {0x5D, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
+    static const uint8_t init5e[] = {0x5E, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
     const uint8_t set[] = {0x5A, 0xBA, 0xC5, 0xC4, (uint8_t)level};
     CFSetRef devs = IOHIDManagerCopyDevices(gHID);
     CFIndex n = devs ? CFSetGetCount(devs) : 0;
@@ -60,6 +74,9 @@ static int applyLevel(int level, int verbose) {
         IOHIDDeviceRef *list = calloc((size_t)n, sizeof(*list));
         CFSetGetValues(devs, (const void **)list);
         for (CFIndex i = 0; i < n; ++i) {
+            /* N-KEY keyboards also expect the LED report IDs initialised. */
+            sendReport(list[i], init5d, sizeof(init5d));
+            sendReport(list[i], init5e, sizeof(init5e));
             IOReturn r1 = sendReport(list[i], init, sizeof(init));
             IOReturn r2 = sendReport(list[i], set, sizeof(set));
             if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, level 0x%x\n", (long)i, r1, r2);
@@ -120,7 +137,27 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "probe")) {
         if (openHID()) return 1;
         CFSetRef devs = IOHIDManagerCopyDevices(gHID);
-        printf("ASUS vendor HID interfaces: %ld\n", devs ? (long)CFSetGetCount(devs) : 0L);
+        CFIndex n = devs ? CFSetGetCount(devs) : 0;
+        printf("ASUS vendor HID interfaces: %ld\n", (long)n);
+        if (n > 0) {
+            IOHIDDeviceRef *list = calloc((size_t)n, sizeof(*list));
+            CFSetGetValues(devs, (const void **)list);
+            for (CFIndex i = 0; i < n; ++i) {
+                static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
+                static const uint8_t query[] = {0x5A, 0x05, 0x20, 0x31, 0x00, 0x08};
+                printf(" [%ld] product 0x%04lx usage 0x%lx:0x%lx featureSize %ld\n", (long)i,
+                       intProp(list[i], CFSTR(kIOHIDProductIDKey)), intProp(list[i], CFSTR(kIOHIDPrimaryUsagePageKey)),
+                       intProp(list[i], CFSTR(kIOHIDPrimaryUsageKey)), featureSize(list[i]));
+                sendReport(list[i], init, sizeof(init));
+                IOReturn w = sendReport(list[i], query, sizeof(query));
+                uint8_t rd[256] = {0x5A}; CFIndex rl = featureSize(list[i]);
+                IOReturn g = IOHIDDeviceGetReport(list[i], kIOHIDReportTypeFeature, 0x5A, rd, &rl);
+                printf("     functions query: set 0x%x get 0x%x len %ld:", w, g, (long)rl);
+                for (CFIndex b = 0; b < rl && b < 16; ++b) printf(" %02x", rd[b]);
+                printf("\n");
+            }
+            free(list);
+        }
         if (devs) CFRelease(devs);
         return 0;
     }
