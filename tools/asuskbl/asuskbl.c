@@ -1,23 +1,27 @@
 /*
- * asuskbl - keyboard backlight helper for ASUS laptops running AsusSMC.
+ * asuskbl - keyboard backlight helper for ASUS laptops with an internal USB
+ * "N-KEY" keyboard (e.g. Zenbook Pro 16X UX7602ZM).
  *
- * AsusSMC exposes the keyboard backlight as the SMC key LKSB (two bytes;
- * level L in 0..255 is written as {L, 0}) and forwards writes to the
- * firmware through ATKD.SKBV. macOS never writes LKSB on T2-model SMBIOS,
- * so this tool does:
+ * These keyboards own their backlight; the firmware's WMI status for the
+ * ACPI keyboard backlight (0x00050021) reports it absent. As Linux hid-asus
+ * does (register facts only; independent implementation), the level is set
+ * with feature report 0x5A on the vendor collection (usage page 0xFF31):
+ *   init  : 5A "ASUS Tech.Inc." 00
+ *   level : 5A BA C5 C4 <0..3>
  *
- *   asuskbl set <0-255>   write one level
+ *   asuskbl probe         list matching HID interfaces
+ *   asuskbl set <0-3>     set one level (0 off, 1 low, 2 medium, 3 high)
  *   asuskbl daemon        per-user agent: F7 cycles off/low/medium/high,
- *                         the level is remembered and re-applied at start
- *                         and after wake
+ *                         remembers the level, re-applies it at start, after
+ *                         wake and when the keyboard re-enumerates
  *
- * Installed setuid root because AppleSMC refuses unprivileged writes. The
- * daemon drops to the invoking user immediately and only regains root for
- * the SMC write itself. The event tap needs Accessibility permission.
+ * No root needed. The daemon's F7 event tap needs Accessibility permission;
+ * opening the keyboard may need Input Monitoring.
  */
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/hid/IOHIDManager.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/IOMessage.h>
 #include <stdio.h>
@@ -25,88 +29,112 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef struct { char major, minor, build, reserved; uint16_t release; } SMCVersion;
-typedef struct { uint16_t version, length; uint32_t cpuPLimit, gpuPLimit, memPLimit; } SMCPLimit;
-typedef struct { uint32_t dataSize, dataType; uint8_t dataAttributes; } SMCKeyInfo;
-typedef struct {
-    uint32_t key; SMCVersion vers; SMCPLimit pLimit; SMCKeyInfo keyInfo;
-    uint8_t result, status, data8; uint32_t data32; uint8_t bytes[32];
-} SMCKeyData;
-
-enum { kSMCUserClient = 2, kSMCReadKeyInfo = 9, kSMCWriteBytes = 6 };
-static const uint8_t kLevels[] = {0x00, 0x40, 0x99, 0xFF}; /* off, low, medium, high */
+static const int kVendorASUS = 0x0B05, kVendorPage = 0xFF31, kReportID = 0x5A;
 static const CGKeyCode kKeyF7 = 98;
-static int gIndex = 0;
-static uid_t gUser;
+static IOHIDManagerRef gHID;
+static int gLevel = 2;
 
-static int smcWriteLKSB(uint8_t level) {
-    int rc = 1;
-    if (seteuid(0) != 0) { fprintf(stderr, "asuskbl: not installed setuid root\n"); return 1; }
-    io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleSMC"));
-    io_connect_t conn = 0;
-    if (svc && IOServiceOpen(svc, mach_task_self(), 0, &conn) == KERN_SUCCESS) {
-        SMCKeyData in, out; size_t outSize = sizeof(out);
-        memset(&in, 0, sizeof(in)); memset(&out, 0, sizeof(out));
-        in.key = ('L' << 24) | ('K' << 16) | ('S' << 8) | 'B';
-        in.data8 = kSMCReadKeyInfo;
-        if (IOConnectCallStructMethod(conn, kSMCUserClient, &in, sizeof(in), &out, &outSize) == KERN_SUCCESS &&
-            out.result == 0 && out.keyInfo.dataSize == 2) {
-            in.data8 = kSMCWriteBytes;
-            in.keyInfo.dataSize = 2;
-            in.bytes[0] = level; in.bytes[1] = 0;
-            outSize = sizeof(out); memset(&out, 0, sizeof(out));
-            if (IOConnectCallStructMethod(conn, kSMCUserClient, &in, sizeof(in), &out, &outSize) == KERN_SUCCESS &&
-                out.result == 0) rc = 0;
+static void setMatch(IOHIDManagerRef m) {
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFNumberRef v = CFNumberCreate(NULL, kCFNumberIntType, &kVendorASUS);
+    CFNumberRef p = CFNumberCreate(NULL, kCFNumberIntType, &kVendorPage);
+    CFDictionarySetValue(d, CFSTR(kIOHIDVendorIDKey), v);
+    CFDictionarySetValue(d, CFSTR(kIOHIDPrimaryUsagePageKey), p);
+    IOHIDManagerSetDeviceMatching(m, d);
+    CFRelease(v); CFRelease(p); CFRelease(d);
+}
+
+static IOReturn sendReport(IOHIDDeviceRef dev, const uint8_t *data, size_t len) {
+    uint8_t buf[16] = {0};
+    memcpy(buf, data, len < sizeof(buf) ? len : sizeof(buf));
+    return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, kReportID, buf, sizeof(buf));
+}
+
+static int applyLevel(int level, int verbose) {
+    static const uint8_t init[] = {0x5A, 'A','S','U','S',' ','T','e','c','h','.','I','n','c','.', 0x00};
+    const uint8_t set[] = {0x5A, 0xBA, 0xC5, 0xC4, (uint8_t)level};
+    CFSetRef devs = IOHIDManagerCopyDevices(gHID);
+    CFIndex n = devs ? CFSetGetCount(devs) : 0;
+    int ok = 0;
+    if (n > 0) {
+        IOHIDDeviceRef *list = calloc((size_t)n, sizeof(*list));
+        CFSetGetValues(devs, (const void **)list);
+        for (CFIndex i = 0; i < n; ++i) {
+            IOReturn r1 = sendReport(list[i], init, sizeof(init));
+            IOReturn r2 = sendReport(list[i], set, sizeof(set));
+            if (verbose) fprintf(stderr, "asuskbl: interface %ld: init 0x%x, level 0x%x\n", (long)i, r1, r2);
+            if (r2 == kIOReturnSuccess) ok = 1;
         }
-        if (rc) fprintf(stderr, "asuskbl: SMC key LKSB not writable (is AsusSMC loaded?)\n");
-        IOServiceClose(conn);
-    } else fprintf(stderr, "asuskbl: AppleSMC not available\n");
-    if (svc) IOObjectRelease(svc);
-    if (seteuid(gUser) != 0) _exit(1);
-    return rc;
+        free(list);
+    }
+    if (devs) CFRelease(devs);
+    if (!ok && verbose) fprintf(stderr, "asuskbl: no ASUS vendor HID interface accepted the report (%ld found)\n", (long)n);
+    return ok ? 0 : 1;
+}
+
+static int openHID(void) {
+    gHID = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
+    setMatch(gHID);
+    IOReturn r = IOHIDManagerOpen(gHID, kIOHIDOptionsTypeNone);
+    if (r != kIOReturnSuccess) { fprintf(stderr, "asuskbl: cannot open HID (0x%x) - allow asuskbl in Input Monitoring\n", r); return 1; }
+    return 0;
 }
 
 static CFStringRef kApp = CFSTR("local.asuskbl");
-static void saveIndex(void) {
-    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &gIndex);
+static void saveLevel(void) {
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &gLevel);
     CFPreferencesSetAppValue(CFSTR("level"), n, kApp); CFPreferencesAppSynchronize(kApp); CFRelease(n);
 }
-static void loadIndex(void) {
+static void loadLevel(void) {
     Boolean ok = false; CFIndex v = CFPreferencesGetAppIntegerValue(CFSTR("level"), kApp, &ok);
-    gIndex = (ok && v >= 0 && v < (CFIndex)sizeof(kLevels)) ? (int)v : 2;
+    gLevel = (ok && v >= 0 && v <= 3) ? (int)v : 2;
 }
 
 static CFMachPortRef gTap;
 static CGEventRef onKey(CGEventTapProxy proxy, CGEventType type, CGEventRef ev, void *ctx) {
     (void)proxy; (void)ctx;
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        CGEventTapEnable(gTap, true); return ev;
-    }
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { CGEventTapEnable(gTap, true); return ev; }
     if (CGEventGetIntegerValueField(ev, kCGKeyboardEventKeycode) != kKeyF7) return ev;
     if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(ev, kCGKeyboardEventAutorepeat)) {
-        gIndex = (gIndex + 1) % (int)sizeof(kLevels);
-        smcWriteLKSB(kLevels[gIndex]); saveIndex();
+        gLevel = (gLevel + 1) % 4; applyLevel(gLevel, 0); saveLevel();
     }
     return NULL; /* swallow F7 */
 }
 
+static void reapply(CFRunLoopTimerRef t, void *info) { (void)t; (void)info; applyLevel(gLevel, 0); }
+static void reapplySoon(double seconds) {
+    CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + seconds, 0, 0, 0, reapply, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopCommonModes); CFRelease(t);
+}
+static void onMatched(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) { (void)ctx; (void)r; (void)sender; (void)dev; reapplySoon(0.5); }
+
 static io_connect_t gPower;
-static void onPower(void *ref, io_service_t s, natural_t msg, void *arg) {
+static void onPower(void *ref, io_service_t s, uint32_t msg, void *arg) {
     (void)ref; (void)s;
-    if (msg == kIOMessageCanSystemSleep || msg == kIOMessageSystemWillSleep) IOAllowPowerChange(gPower, (long)arg);
-    else if (msg == kIOMessageSystemHasPoweredOn) { sleep(1); smcWriteLKSB(kLevels[gIndex]); }
+    if (msg == kIOMessageCanSystemSleep || msg == kIOMessageSystemWillSleep) IOAllowPowerChange(gPower, (long)(intptr_t)arg);
+    else if (msg == kIOMessageSystemHasPoweredOn) { reapplySoon(1.5); reapplySoon(4.0); }
 }
 
 int main(int argc, char **argv) {
-    gUser = getuid();
-    if (seteuid(gUser) != 0) return 1;
+    if (geteuid() == 0 && getuid() != 0) { if (seteuid(getuid()) != 0) return 1; } /* never keep setuid */
+    if (argc == 2 && !strcmp(argv[1], "probe")) {
+        if (openHID()) return 1;
+        CFSetRef devs = IOHIDManagerCopyDevices(gHID);
+        printf("ASUS vendor HID interfaces: %ld\n", devs ? (long)CFSetGetCount(devs) : 0L);
+        if (devs) CFRelease(devs);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "set")) {
         char *end = NULL; long v = strtol(argv[2], &end, 10);
-        if (!end || *end || v < 0 || v > 255) { fprintf(stderr, "usage: asuskbl set <0-255>\n"); return 2; }
-        return smcWriteLKSB((uint8_t)v);
+        if (!end || *end || v < 0 || v > 3) { fprintf(stderr, "usage: asuskbl set <0-3>\n"); return 2; }
+        if (openHID()) return 1;
+        return applyLevel((int)v, 1);
     }
     if (argc == 2 && !strcmp(argv[1], "daemon")) {
-        loadIndex(); smcWriteLKSB(kLevels[gIndex]);
+        if (openHID()) return 1;
+        loadLevel();
+        IOHIDManagerRegisterDeviceMatchingCallback(gHID, onMatched, NULL);
+        IOHIDManagerScheduleWithRunLoop(gHID, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
         IONotificationPortRef port = NULL; io_object_t notifier = 0;
         gPower = IORegisterForSystemPower(NULL, &port, onPower, &notifier);
         if (gPower) CFRunLoopAddSource(CFRunLoopGetCurrent(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
@@ -116,9 +144,10 @@ int main(int argc, char **argv) {
         CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, gTap, 0);
         CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
         CGEventTapEnable(gTap, true);
+        reapplySoon(0.5);
         CFRunLoopRun();
         return 0;
     }
-    fprintf(stderr, "usage: asuskbl set <0-255> | asuskbl daemon\n");
+    fprintf(stderr, "usage: asuskbl probe | asuskbl set <0-3> | asuskbl daemon\n");
     return 2;
 }
