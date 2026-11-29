@@ -3973,10 +3973,86 @@ static IOReturn vi2cInit(void *that) {
  const auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgInit)(that);
  vi2cTrace[i][5]=r;vi2cTrace[i][7]|=8;vi2cPublish();return r;
 }
+// Opt-in -wex-i2c-irqfix: macOS's IO-APIC driver accepts only 48 vectors
+// (Vector Count 48 from base 64), but the ASUS UX7602ZM routes LPSS I2C1
+// (8086:51E9, touchpad bus) INTB to GSI 52, so registerInterrupt fails with
+// kIOReturnBadArgument and VoodooI2C abandons the bus. When that happens on a
+// known LPSS controller, use a PCI MSI source if one exists, otherwise poll
+// the controller's own interrupt handler every 1 ms. The nub's enable/disable
+// calls for that controller are redirected so the out-of-range legacy vector
+// is never touched. WEXI2CIrqFallback per controller: mode (1 MSI, 2 poll),
+// MSI source, poll ticks, original/last error.
+static mach_vm_address_t vi2cHandler {},vi2cOrgNubDisable {},vi2cOrgNubEnable {};
+static uint32_t vi2cFallback[3][4] {};
+static void *vi2cPollDrv[3] {};static IOService *vi2cPollNub[3] {};static thread_call_t vi2cPollCall[3] {};
+static void vi2cPublishFallback() {
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXI2CIrqFallback",vi2cFallback,sizeof(vi2cFallback));
+}
+static IOPCIDevice *vi2cPciFromNub(IOService *nub) {
+ auto ctl=nub?nub->getProvider():nullptr;
+ return ctl?OSDynamicCast(IOPCIDevice,ctl->getProvider()):nullptr;
+}
+static void vi2cPollTick(thread_call_param_t p0,thread_call_param_t) {
+ const auto i=static_cast<unsigned>(reinterpret_cast<uintptr_t>(p0));
+ if(i>1 || !vi2cPollDrv[i] || !vi2cHandler || vi2cFallback[i][0]!=2)return;
+ reinterpret_cast<void (*)(void *,OSObject *,void *,IOService *,int)>(vi2cHandler)(vi2cPollDrv[i],static_cast<OSObject *>(vi2cPollDrv[i]),nullptr,vi2cPollNub[i],0);
+ if((++vi2cFallback[i][2]&0x3FF)==1)vi2cPublishFallback();
+ uint64_t deadline=0;clock_interval_to_deadline(1,kMillisecondScale,&deadline);
+ thread_call_enter_delayed(vi2cPollCall[i],deadline);
+}
+static IOReturn vi2cIrqFallback(void *that,unsigned i,IOReturn r) {
+ if(i>1)return r;
+ if(vi2cFallback[i][0])return kIOReturnSuccess;
+ auto drv=static_cast<IOService *>(that);
+ auto nub=drv->getProvider();
+ auto pci=vi2cPciFromNub(nub);
+ vi2cFallback[i][3]=r;
+ if(!pci || !vi2cHandler || !vi2cOrgNubDisable || !vi2cOrgNubEnable){vi2cPublishFallback();return r;}
+ for(int src=1;src<8;++src) {
+  int type=0;
+  if(pci->getInterruptType(src,&type)!=kIOReturnSuccess)break;
+  if(!(type&kIOInterruptTypePCIMessaged))continue;
+  const auto rr=pci->registerInterrupt(src,drv,reinterpret_cast<IOInterruptAction>(vi2cHandler),nullptr);
+  if(rr==kIOReturnSuccess) {
+   vi2cFallback[i][0]=1;vi2cFallback[i][1]=static_cast<uint32_t>(src);
+   pci->enableInterrupt(src);vi2cPublishFallback();
+   return kIOReturnSuccess;
+  }
+  vi2cFallback[i][3]=rr;
+ }
+ vi2cPollDrv[i]=that;vi2cPollNub[i]=nub;
+ vi2cPollCall[i]=thread_call_allocate(vi2cPollTick,reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(i)));
+ if(!vi2cPollCall[i]){vi2cPublishFallback();return r;}
+ vi2cFallback[i][0]=2;vi2cPublishFallback();
+ uint64_t deadline=0;clock_interval_to_deadline(1,kMillisecondScale,&deadline);
+ thread_call_enter_delayed(vi2cPollCall[i],deadline);
+ return kIOReturnSuccess;
+}
+static IOReturn vi2cNubDisable(void *that,int source) {
+ const auto i=vi2cIndexFromNub(static_cast<IOService *>(that));
+ if(i<2 && vi2cFallback[i][0]) {
+  if(vi2cFallback[i][0]==1)if(auto pci=vi2cPciFromNub(static_cast<IOService *>(that)))return pci->disableInterrupt(static_cast<int>(vi2cFallback[i][1]));
+  return kIOReturnSuccess;
+ }
+ return reinterpret_cast<IOReturn (*)(void *,int)>(vi2cOrgNubDisable)(that,source);
+}
+static IOReturn vi2cNubEnable(void *that,int source) {
+ const auto i=vi2cIndexFromNub(static_cast<IOService *>(that));
+ if(i<2 && vi2cFallback[i][0]) {
+  if(vi2cFallback[i][0]==1)if(auto pci=vi2cPciFromNub(static_cast<IOService *>(that)))return pci->enableInterrupt(static_cast<int>(vi2cFallback[i][1]));
+  return kIOReturnSuccess;
+ }
+ return reinterpret_cast<IOReturn (*)(void *,int)>(vi2cOrgNubEnable)(that,source);
+}
 static IOReturn vi2cIrq(void *that) {
  const auto i=vi2cIndexFromNub(static_cast<IOService *>(that)->getProvider());
- const auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgIrq)(that);
- vi2cTrace[i][6]=r;vi2cTrace[i][7]|=0x10;vi2cPublish();return r;
+ auto r=reinterpret_cast<IOReturn (*)(void *)>(vi2cOrgIrq)(that);
+ vi2cTrace[i][6]=r;vi2cTrace[i][7]|=0x10;
+ if(r!=kIOReturnSuccess && r!=kIOReturnStillOpen && checkKernelArgument("-wex-i2c-irqfix")) {
+  r=vi2cIrqFallback(that,i,r);
+  if(r==kIOReturnSuccess)vi2cTrace[i][7]|=vi2cFallback[i][0]==1?0x20:0x40;
+ }
+ vi2cPublish();return r;
 }
 static void vi2cRoute(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  struct {const char *symbol;mach_vm_address_t to;mach_vm_address_t *org;} routes[] {
@@ -3985,7 +4061,11 @@ static void vi2cRoute(KernelPatcher &patcher,size_t index,mach_vm_address_t addr
   {"__ZN25VoodooI2CControllerDriver12getBusConfigEv",reinterpret_cast<mach_vm_address_t>(vi2cBus),&vi2cOrgBus},
   {"__ZN25VoodooI2CControllerDriver13initialiseBusEv",reinterpret_cast<mach_vm_address_t>(vi2cInit),&vi2cOrgInit},
   {"__ZN25VoodooI2CControllerDriver17startI2CInterruptEv",reinterpret_cast<mach_vm_address_t>(vi2cIrq),&vi2cOrgIrq},
+  {"__ZN22VoodooI2CControllerNub16disableInterruptEi",reinterpret_cast<mach_vm_address_t>(vi2cNubDisable),&vi2cOrgNubDisable},
+  {"__ZN22VoodooI2CControllerNub15enableInterruptEi",reinterpret_cast<mach_vm_address_t>(vi2cNubEnable),&vi2cOrgNubEnable},
  };
+ vi2cHandler=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN25VoodooI2CControllerDriver15handleInterruptEP8OSObjectPvP9IOServicei",address,size);
+ if(patcher.getError()!=KernelPatcher::Error::NoError){patcher.clearError();vi2cHandler=0;}
  for(unsigned k=0;k<arrsize(routes);++k) {
   const auto at=patcher.solveSymbol<mach_vm_address_t>(index,routes[k].symbol,address,size);
   if(!at || patcher.getError()!=KernelPatcher::Error::NoError){patcher.clearError();continue;}
@@ -4006,7 +4086,7 @@ void XE::init() {
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
     lilu.onKextLoadForce(&kextIntelTGL);
     lilu.onKextLoadForce(&kextIntelTGLFb);
-    if(checkKernelArgument("-wex-i2c-trace"))lilu.onKextLoadForce(&kextVoodooI2C,1,vi2cOnLoad,nullptr);
+    if(checkKernelArgument("-wex-i2c-trace") || checkKernelArgument("-wex-i2c-irqfix"))lilu.onKextLoadForce(&kextVoodooI2C,1,vi2cOnLoad,nullptr);
 }
 
 void XE::selectProfile(const XELP::Profile &profile) {

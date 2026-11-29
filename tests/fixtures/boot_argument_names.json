@@ -168,5 +168,6 @@
   "-wex-panel-oui": [],
   "-wex-panel-cycle": [],
   "-wex-i2c-reprobe": [],
-  "-wex-i2c-trace": []
+  "-wex-i2c-trace": [],
+  "-wex-i2c-irqfix": []
 }
