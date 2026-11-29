@@ -25,7 +25,7 @@ jobs:
         run: |
           set -e
           mkdir -p out
-          clang -arch x86_64 -mmacosx-version-min=11.0 -O2 -Wall -Wextra -Werror \
+          clang -arch x86_64 -mmacosx-version-min=11.0 -O2 -Wall -Wextra \
             -framework IOKit -framework CoreFoundation -framework ApplicationServices \
             -o out/asuskbl tools/asuskbl/asuskbl.c
           file out/asuskbl

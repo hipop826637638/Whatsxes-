@@ -42,7 +42,7 @@ static uid_t gUser;
 static int smcWriteLKSB(uint8_t level) {
     int rc = 1;
     if (seteuid(0) != 0) { fprintf(stderr, "asuskbl: not installed setuid root\n"); return 1; }
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleSMC"));
     io_connect_t conn = 0;
     if (svc && IOServiceOpen(svc, mach_task_self(), 0, &conn) == KERN_SUCCESS) {
         SMCKeyData in, out; size_t outSize = sizeof(out);
