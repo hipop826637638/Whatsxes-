@@ -17,11 +17,24 @@ template<class IO> bool probe(IO &io,Caps &c) {
  if(!c.set && !(caps[2]&1))return false;
  if(!c.set)return true;
  uint8_t bits=0;if(!io.read(0x724,&bits,1))return false;bits&=31;
- // PWMGEN_BIT_COUNT describes a sink PWM generator. An AUX-level sink
- // without one may report 0 (Samsung ATNA60YV02: 0x702=0xA6, 0x724=0);
- // the level width then follows BYTE_COUNT, as in Linux
- // drm_edp_backlight_probe_max().
- if(!bits){c.maximum=c.wide?0xFFFFU:0xFFU;return true;}
+ // PWMGEN_BIT_COUNT may read 0 before a source programs it. The sink's
+ // supported width is PWMGEN_BIT_COUNT_CAP_MIN/MAX (0x725/0x726): Samsung
+ // ATNA60YV02 reports 0x702=0xA6, 0x724=0, 0x725=0x726=11 and its firmware
+ // level is 0x033A, so the level range is 11 bits; writing the full 16-bit
+ // BYTE_COUNT range there leaves only a few distinct steps. As Linux
+ // drm_edp_backlight_probe_max() does, clamp to the capability range and
+ // program the width. With no capability range the width follows BYTE_COUNT.
+ if(!bits) {
+  uint8_t range[2] {};
+  if(io.read(0x725,range,2)) {
+   const uint8_t lo=range[0]&31,hi=range[1]&31;
+   if(hi && hi>=lo && hi<=(c.wide?16:8)) {
+    uint8_t width=hi;
+    if(io.write(0x724,&width,1)){c.maximum=(1U<<width)-1;return true;}
+   }
+  }
+  c.maximum=c.wide?0xFFFFU:0xFFU;return true;
+ }
  if(bits>16 || (!c.wide && bits>8))return false;
  c.maximum=(1U<<bits)-1;return true;
 }
