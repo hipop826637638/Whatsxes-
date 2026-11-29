@@ -15522,7 +15522,12 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
    if(display13Pattern){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13PatternStartNs);}
    if(display13BLProbe){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13BLProbeStartNs);}
    if(display13ProbeEnabled){uint64_t t=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&display13ProbeStartNs);display13ProbeTimedFn=&XE::display13PanelProbeTimed;}
-   display13SamplerCall=thread_call_allocate(display13SamplerTick,nullptr);
+   // The 5 s live sampler (scanout ring, timing/PPS captures, I2C probes,
+   // DPCD dumps) only serves diagnostics and the opt-in panel tests above.
+   const bool samplerWanted=checkKernelArgument("-wex-panel-diag") || display13SamplerNoDIP || display13ProbeEnabled ||
+    display13NoASSRFn || display13BLProbe || display13NoGamma || display13Pattern || display13Fix2 || display13CRCTest ||
+    display13PPS1Restore || display13OUITest || checkKernelArgument("-wex-i2c-reprobe");
+   if(samplerWanted)display13SamplerCall=thread_call_allocate(display13SamplerTick,nullptr);
    if(display13SamplerCall) {
     uint64_t deadline=0;clock_interval_to_deadline(5,kSecondScale,&deadline);
     thread_call_enter_delayed(display13SamplerCall,deadline);
@@ -15972,10 +15977,17 @@ void XE::display13PanelFix2() {
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelFix2",r,sizeof(display13Fix2Rec));
 }
+// Per-brightness panel diagnostics (Intel HDR block readout, live pipeline,
+// DPCD and surface snapshot) take the display lock and several AUX
+// transactions on every backlight update, which stalls WindowServer on
+// slider moves and dimming. They now run only with -wex-panel-diag; the HDR
+// write path still runs with -wex-panel-hdr.
+static int8_t display13BacklightDiag=-1;
 uint32_t XE::wrapDisplay13BacklightAudit(void *controller,uint32_t brightness) {
  const auto result=wrapADLSPanelBacklight(controller,brightness);
- display13PanelHDR(brightness);
- display13PanelSnapshot(brightness,result);
+ if(display13BacklightDiag<0)display13BacklightDiag=checkKernelArgument("-wex-panel-diag")?1:0;
+ if(display13BacklightDiag || checkKernelArgument("-wex-panel-hdr"))display13PanelHDR(brightness);
+ if(display13BacklightDiag)display13PanelSnapshot(brightness,result);
  return result;
 }
 uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
