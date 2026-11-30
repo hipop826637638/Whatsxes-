@@ -13,6 +13,7 @@
  *   asuskbl set <0-3>     set one level (0 off, 1 low, 2 medium, 3 high)
  *   asuskbl color <c>     set the colour (RRGGBB or a name), remembered
  *   asuskbl daemon        per-user agent: F7 cycles off/low/medium/high,
+ *                         light off during sleep and display sleep,
  *                         remembers the level, re-applies it at start, after
  *                         wake and when the keyboard re-enumerates
  *
@@ -152,11 +153,25 @@ static void reapplySoon(double seconds) {
 }
 static void onMatched(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) { (void)ctx; (void)r; (void)sender; (void)dev; reapplySoon(0.5); }
 
+/* The keyboard keeps USB power while the system sleeps and while the display
+ * is off, so the light has to be switched off explicitly. The saved level is
+ * left alone and put back on wake / display on. */
+static int gDark; /* light switched off for sleep or display sleep */
+static void lightOff(void) { gDark = 1; applyLevel(0, 0); }
+
 static io_connect_t gPower;
 static void onPower(void *ref, io_service_t s, uint32_t msg, void *arg) {
     (void)ref; (void)s;
-    if (msg == kIOMessageCanSystemSleep || msg == kIOMessageSystemWillSleep) IOAllowPowerChange(gPower, (long)(intptr_t)arg);
-    else if (msg == kIOMessageSystemHasPoweredOn) { reapplySoon(1.5); reapplySoon(4.0); }
+    if (msg == kIOMessageSystemWillSleep) { lightOff(); IOAllowPowerChange(gPower, (long)(intptr_t)arg); }
+    else if (msg == kIOMessageCanSystemSleep) IOAllowPowerChange(gPower, (long)(intptr_t)arg);
+    else if (msg == kIOMessageSystemHasPoweredOn) { gDark = 0; reapplySoon(1.5); reapplySoon(4.0); }
+}
+
+static void watchDisplay(CFRunLoopTimerRef t, void *info) {
+    (void)t; (void)info;
+    int asleep = CGDisplayIsAsleep(CGMainDisplayID());
+    if (asleep && !gDark) lightOff();
+    else if (!asleep && gDark) { gDark = 0; reapply(NULL, NULL); }
 }
 
 int main(int argc, char **argv) {
@@ -218,6 +233,8 @@ int main(int argc, char **argv) {
         CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
         CGEventTapEnable(gTap, true);
         reapplySoon(0.5);
+        CFRunLoopTimerRef dt = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 2, 1.0, 0, 0, watchDisplay, NULL);
+        CFRunLoopAddTimer(CFRunLoopGetCurrent(), dt, kCFRunLoopCommonModes);
         CFRunLoopRun();
         return 0;
     }
