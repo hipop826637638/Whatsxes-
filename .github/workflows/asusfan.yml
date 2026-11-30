@@ -1,0 +1,61 @@
+name: AsusFan build
+
+# AsusFan.kext (fan rpm + ASUS fan mode through ATKD WMNB) and the asusfan CLI.
+# See tools/asusfan/AsusFan.cpp.
+
+on:
+  push:
+    paths:
+      - 'tools/asusfan/**'
+      - '.github/workflows/asusfan.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MACKERNELSDK_REV: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch MacKernelSDK
+        run: |
+          git clone --quiet https://github.com/acidanthera/MacKernelSDK MacKernelSDK
+          git -C MacKernelSDK checkout --quiet "${MACKERNELSDK_REV}"
+      - name: Build kext
+        run: |
+          set -e
+          SDK=MacKernelSDK
+          K=out/AsusFan.kext/Contents
+          mkdir -p "$K/MacOS"
+          CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2 -mkernel -fno-builtin -fno-common -nostdinc \
+            -I$SDK/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Wall"
+          clang $CFLAGS -c tools/asusfan/kmod_info.c -o out/kmod_info.o
+          clang++ $CFLAGS -std=gnu++17 -fapple-kext -fno-rtti -fno-exceptions -fno-asynchronous-unwind-tables \
+            -c tools/asusfan/AsusFan.cpp -o out/AsusFan.o
+          clang++ -arch x86_64 -mmacosx-version-min=10.15 -nostdlib -Xlinker -kext -Xlinker -no_data_const \
+            -L$SDK/Library/x86_64 -lkmod -lkmodc++ -lcc_kext \
+            out/kmod_info.o out/AsusFan.o -o "$K/MacOS/AsusFan"
+          cp tools/asusfan/Info.plist "$K/Info.plist"
+          plutil -lint "$K/Info.plist"
+          file "$K/MacOS/AsusFan"
+          nm "$K/MacOS/AsusFan" | grep -E "kmod_info|AsusFan.*MetaClass" | head
+          nm -u "$K/MacOS/AsusFan" | head -40
+      - name: Build CLI
+        run: |
+          clang -arch x86_64 -mmacosx-version-min=11.0 -O2 -Wall -Wextra \
+            -framework IOKit -framework CoreFoundation -o out/asusfan tools/asusfan/asusfan.c
+          file out/asusfan
+      - name: Pack
+        run: cd out && zip -qry AsusFan.zip AsusFan.kext asusfan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsusFan
+          path: out/AsusFan.zip
+          if-no-files-found: error
