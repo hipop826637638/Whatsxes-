@@ -10,11 +10,21 @@
  *   0x00110014  second fan, same format, 0 when absent
  *   0x00110019  thermal policy, 0 standard, 1 whisper, 2 performance
  *
+ * Mode 3, "cool", is ours: the firmware's Performance policy plus a
+ * temperature rule. When the CPU package reaches FanBoostOn degrees the fans
+ * are switched to full speed (DEVS 0x00110013 = 1, the switch Linux asus-wmi
+ * uses for pwm1_enable 0); at FanBoostOff they go back to the firmware's own
+ * control. The firmware offers no finer curve than that on this model.
+ * Leaving the mode, stopping, sleeping or shutting down always hands the fans
+ * back to the firmware.
+ *
  * Registry properties (ioreg -rc AsusFan):
- *   CPUFanRPM, GPUFanRPM, FanMode, FanModeName
- * Set the mode from user space with IORegistryEntrySetCFProperty
- * (key "FanMode", number 0-2) - tools/asusfan/asusfan.c does this.
- * Boot argument asusfan=N picks the mode at boot.
+ *   CPUFanRPM, GPUFanRPM, CPUTemp, FanMode, FanModeName, FanBoostOn,
+ *   FanBoostOff, FanFullSpeed
+ * Set from user space with IORegistryEntrySetCFProperties: "FanMode" (0-3 or
+ * a name), "FanBoostOn" / "FanBoostOff" (degrees C) - tools/asusfan/asusfan.c.
+ * Boot arguments: asusfan=N picks the mode at boot, asusfanon=/asusfanoff=
+ * the thresholds.
  */
 
 #include <IOKit/IOService.h>
@@ -28,6 +38,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
+#include <i386/proc_reg.h>
 
 #define LOG(fmt, ...) IOLog("AsusFan: " fmt "\n", ##__VA_ARGS__)
 
@@ -37,12 +48,16 @@ static const uint32_t kDevCpuFan = 0x00110013;
 static const uint32_t kDevGpuFan = 0x00110014;
 static const uint32_t kDevPolicy = 0x00110019;
 static const uint32_t kPollMs = 2000;
+static const uint32_t kModeCool = 3;
+static const uint32_t kMsrTempTarget = 0x1A2;
+static const uint32_t kMsrPkgThermStatus = 0x1B1;
 
 static const char *modeName(uint32_t m) {
     switch (m) {
         case 0: return "standard";
         case 1: return "whisper";
         case 2: return "performance";
+        case 3: return "cool";
         default: return "unknown";
     }
 }
@@ -55,6 +70,16 @@ class AsusFan : public IOService {
     IOTimerEventSource *timer {nullptr};
     IOCommandGate *gate {nullptr};
     bool hasPolicy {false};
+    uint32_t mode {0};          // what we report: 0-2 firmware, 3 cool
+    bool fullSpeed {false};
+    uint32_t boostOn {75}, boostOff {65};
+    uint32_t tjMax {100};
+
+    uint32_t cpuTemp();
+    void setFullSpeed(bool on);
+    IOReturn setThresholds(uint32_t on, uint32_t off);
+    static IOReturn gatedThresholds(OSObject *owner, void *a0, void *a1, void *, void *);
+    IOReturn sleepGated() { fullSpeed = true; setFullSpeed(false); return kIOReturnSuccess; }
 
     bool wmi(uint32_t method, uint32_t a0, uint32_t a1, uint32_t *out);
     uint32_t fanRpm(uint32_t dev);
@@ -68,6 +93,8 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     IOReturn setProperties(OSObject *properties) override;
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
+    void systemWillShutdown(IOOptionBits spec) override;
 };
 
 OSDefineMetaClassAndStructors(AsusFan, IOService)
@@ -93,17 +120,40 @@ uint32_t AsusFan::fanRpm(uint32_t dev) {
     return (v & 0xFFFF) * 100;
 }
 
+uint32_t AsusFan::cpuTemp() {
+    uint64_t st = rdmsr64(kMsrPkgThermStatus);
+    if (!(st & (1ULL << 31))) return 0;            // reading not valid
+    uint32_t below = (uint32_t)((st >> 16) & 0x7F);
+    return below < tjMax ? tjMax - below : 0;
+}
+
+void AsusFan::setFullSpeed(bool on) {
+    if (on == fullSpeed) return;
+    uint32_t res = 0;
+    if (wmi(kDEVS, kDevCpuFan, on ? 1 : 0, &res)) {
+        fullSpeed = on;
+        LOG("fans %s (firmware answered %u)", on ? "full speed" : "back to firmware control", res);
+    }
+}
+
 void AsusFan::refresh() {
+    uint32_t t = cpuTemp();
+    setProperty("CPUTemp", t, 32);
     setProperty("CPUFanRPM", fanRpm(kDevCpuFan), 32);
     setProperty("GPUFanRPM", fanRpm(kDevGpuFan), 32);
-    if (hasPolicy) {
-        uint32_t v = 0;
-        if (wmi(kDSTS, kDevPolicy, 0, &v)) {
-            uint32_t mode = v & 0xFF;
-            setProperty("FanMode", mode, 32);
-            setProperty("FanModeName", modeName(mode));
-        }
+    if (mode == kModeCool && t) {
+        if (!fullSpeed && t >= boostOn) setFullSpeed(true);
+        else if (fullSpeed && t <= boostOff) setFullSpeed(false);
     }
+    if (hasPolicy && mode != kModeCool) {
+        uint32_t v = 0;
+        if (wmi(kDSTS, kDevPolicy, 0, &v)) mode = v & 0xFF;
+    }
+    setProperty("FanMode", mode, 32);
+    setProperty("FanModeName", modeName(mode));
+    setProperty("FanFullSpeed", fullSpeed);
+    setProperty("FanBoostOn", boostOn, 32);
+    setProperty("FanBoostOff", boostOff, 32);
 }
 
 void AsusFan::onTimer(OSObject *owner, IOTimerEventSource *sender) {
@@ -113,14 +163,43 @@ void AsusFan::onTimer(OSObject *owner, IOTimerEventSource *sender) {
     sender->setTimeoutMS(kPollMs);
 }
 
-IOReturn AsusFan::setModeGated(uint32_t mode) {
+IOReturn AsusFan::setModeGated(uint32_t newMode) {
     if (!hasPolicy) return kIOReturnUnsupported;
-    if (mode > 2) return kIOReturnBadArgument;
+    if (newMode > kModeCool) return kIOReturnBadArgument;
+    uint32_t policy = newMode == kModeCool ? 2 : newMode;
     uint32_t res = 0;
-    if (!wmi(kDEVS, kDevPolicy, mode, &res)) return kIOReturnError;
+    if (!wmi(kDEVS, kDevPolicy, policy, &res)) return kIOReturnError;
+    if (newMode != kModeCool) setFullSpeed(false);
+    mode = newMode;
     LOG("fan mode -> %s (firmware answered %u)", modeName(mode), res);
     refresh();
     return kIOReturnSuccess;
+}
+
+IOReturn AsusFan::setThresholds(uint32_t on, uint32_t off) {
+    if (on < 50 || on > 95 || off < 40 || off + 3 > on) return kIOReturnBadArgument;
+    boostOn = on; boostOff = off;
+    LOG("cool mode thresholds: full speed at %u C, back at %u C", on, off);
+    refresh();
+    return kIOReturnSuccess;
+}
+
+IOReturn AsusFan::gatedThresholds(OSObject *owner, void *a0, void *a1, void *, void *) {
+    auto self = OSDynamicCast(AsusFan, owner);
+    if (!self) return kIOReturnError;
+    return self->setThresholds((uint32_t)(uintptr_t)a0, (uint32_t)(uintptr_t)a1);
+}
+
+IOReturn AsusFan::setPowerState(unsigned long state, IOService *) {
+    // Hand the fans back to the firmware across sleep; refresh() re-applies
+    // the cool rule after wake.
+    if (state == 0 && gate) gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &AsusFan::sleepGated));
+    return kIOPMAckImplied;
+}
+
+void AsusFan::systemWillShutdown(IOOptionBits spec) {
+    if (gate) gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &AsusFan::sleepGated));
+    IOService::systemWillShutdown(spec);
 }
 
 IOReturn AsusFan::gatedSetMode(OSObject *owner, void *arg0, void *, void *, void *) {
@@ -154,6 +233,14 @@ bool AsusFan::start(IOService *provider) {
     LOG("started, thermal policy %s (DSTS 0x%x), CPU fan %u rpm",
         hasPolicy ? "present" : "absent", v, fanRpm(kDevCpuFan));
 
+    uint32_t tj = (uint32_t)((rdmsr64(kMsrTempTarget) >> 16) & 0xFF);
+    if (tj >= 70 && tj <= 125) tjMax = tj;
+    uint32_t arg = 0;
+    if (PE_parse_boot_argn("asusfanon", &arg, sizeof(arg))) boostOn = arg;
+    if (PE_parse_boot_argn("asusfanoff", &arg, sizeof(arg))) boostOff = arg;
+    if (boostOn < 50 || boostOn > 95 || boostOff < 40 || boostOff + 3 > boostOn) { boostOn = 75; boostOff = 65; }
+    LOG("TjMax %u C, package now %u C", tjMax, cpuTemp());
+
     loop = IOWorkLoop::workLoop();
     if (!loop) return false;
     gate = IOCommandGate::commandGate(this);
@@ -165,8 +252,20 @@ bool AsusFan::start(IOService *provider) {
     }
 
     uint32_t bootMode = 0;
-    if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= 2)
+    if (hasPolicy) {
+        uint32_t v = 0;
+        if (wmi(kDSTS, kDevPolicy, 0, &v)) mode = v & 0xFF;
+    }
+    if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= kModeCool)
         gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(bootMode)));
+
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+    };
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, states, 2);
 
     refresh();
     timer->setTimeoutMS(kPollMs);
@@ -175,6 +274,8 @@ bool AsusFan::start(IOService *provider) {
 }
 
 void AsusFan::stop(IOService *provider) {
+    if (gate) gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &AsusFan::sleepGated));
+    PMstop();
     if (timer) {
         timer->cancelTimeout();
         if (loop) loop->removeEventSource(timer);
@@ -192,15 +293,22 @@ void AsusFan::stop(IOService *provider) {
 IOReturn AsusFan::setProperties(OSObject *properties) {
     auto dict = OSDynamicCast(OSDictionary, properties);
     if (!dict) return kIOReturnBadArgument;
+    auto on = OSDynamicCast(OSNumber, dict->getObject("FanBoostOn"));
+    auto off = OSDynamicCast(OSNumber, dict->getObject("FanBoostOff"));
+    if (on || off) {
+        uint32_t a = on ? on->unsigned32BitValue() : boostOn, b = off ? off->unsigned32BitValue() : boostOff;
+        IOReturn r = gate->runAction(&AsusFan::gatedThresholds, (void *)(uintptr_t)a, (void *)(uintptr_t)b);
+        if (r != kIOReturnSuccess || !dict->getObject("FanMode")) return r;
+    }
     uint32_t mode = 0xFF;
     if (auto n = OSDynamicCast(OSNumber, dict->getObject("FanMode"))) {
         mode = n->unsigned32BitValue();
     } else if (auto s = OSDynamicCast(OSString, dict->getObject("FanMode"))) {
-        for (uint32_t m = 0; m <= 2; m++)
+        for (uint32_t m = 0; m <= kModeCool; m++)
             if (s->isEqualTo(modeName(m))) mode = m;
     } else {
         return kIOReturnUnsupported;
     }
-    if (mode > 2) return kIOReturnBadArgument;
+    if (mode > kModeCool) return kIOReturnBadArgument;
     return gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)));
 }

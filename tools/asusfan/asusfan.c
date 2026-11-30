@@ -4,16 +4,21 @@
  *   asusfan                      show CPU/GPU fan rpm and the current mode
  *   asusfan watch                show them every 2 s (Ctrl-C to stop)
  *   asusfan standard|whisper|performance
- *                                switch the mode (as MyASUS does)
+ *                                switch the firmware mode (as MyASUS does)
+ *   asusfan cool [ON OFF]        Performance, plus fans at full speed from ON
+ *                                degrees C until the CPU is back at OFF
+ *                                (default 75 / 65)
  *
- * The mode lasts until the next restart; add asusfan=0/1/2 to boot-args to
- * pick it at boot (0 standard, 1 whisper, 2 performance).
+ * The mode lasts until the next restart; add asusfan=0/1/2/3 to boot-args to
+ * pick it at boot (0 standard, 1 whisper, 2 performance, 3 cool), and
+ * asusfanon=/asusfanoff= for the cool thresholds.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 static io_service_t findDriver(void) {
     io_service_t s = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AsusFan"));
@@ -43,8 +48,16 @@ static void strProp(io_service_t s, const char *key, char *buf, size_t len) {
 static void show(io_service_t s) {
     char name[32];
     strProp(s, "FanModeName", name, sizeof(name));
-    long cpu = numProp(s, "CPUFanRPM"), gpu = numProp(s, "GPUFanRPM");
-    printf("CPU fan %5ld rpm   GPU fan %5ld rpm   mode %s\n", cpu, gpu, name);
+    long cpu = numProp(s, "CPUFanRPM"), gpu = numProp(s, "GPUFanRPM"), t = numProp(s, "CPUTemp");
+    printf("CPU %3ld C   CPU fan %5ld rpm   GPU fan %5ld rpm   mode %s", t, cpu, gpu, name);
+    if (!strcmp(name, "cool")) {
+        CFStringRef k = CFSTR("FanFullSpeed");
+        CFTypeRef v = IORegistryEntryCreateCFProperty(s, k, NULL, 0);
+        printf("  (full speed at %ld C, back at %ld C%s)", numProp(s, "FanBoostOn"), numProp(s, "FanBoostOff"),
+               v == kCFBooleanTrue ? ", fans at FULL now" : "");
+        if (v) CFRelease(v);
+    }
+    printf("\n");
 }
 
 int main(int argc, char **argv) {
@@ -54,12 +67,26 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "watch")) {
         for (;;) { show(s); fflush(stdout); sleep(2); }
     }
-    static const char *modes[] = {"standard", "whisper", "performance"};
-    for (int m = 0; m < 3; m++) {
-        if (argc == 2 && !strcmp(argv[1], modes[m])) {
+    static const char *modes[] = {"standard", "whisper", "performance", "cool"};
+    for (int m = 0; m < 4; m++) {
+        if ((argc == 2 || (m == 3 && argc == 4)) && !strcmp(argv[1], modes[m])) {
+            CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &m);
-            kern_return_t r = IORegistryEntrySetCFProperty(s, CFSTR("FanMode"), n);
+            CFDictionarySetValue(d, CFSTR("FanMode"), n);
             CFRelease(n);
+            if (argc == 4) {
+                int on = atoi(argv[2]), off = atoi(argv[3]);
+                if (on < 50 || on > 95 || off < 40 || off + 3 > on) {
+                    fprintf(stderr, "thresholds: ON 50-95, OFF at least 3 below ON (e.g. asusfan cool 72 62)\n");
+                    CFRelease(d); IOObjectRelease(s); return 2;
+                }
+                CFNumberRef a = CFNumberCreate(NULL, kCFNumberIntType, &on), b = CFNumberCreate(NULL, kCFNumberIntType, &off);
+                CFDictionarySetValue(d, CFSTR("FanBoostOn"), a);
+                CFDictionarySetValue(d, CFSTR("FanBoostOff"), b);
+                CFRelease(a); CFRelease(b);
+            }
+            kern_return_t r = IORegistryEntrySetCFProperties(s, d);
+            CFRelease(d);
             if (r != KERN_SUCCESS) { fprintf(stderr, "could not set mode (0x%x)\n", r); IOObjectRelease(s); return 1; }
             usleep(300000);
             show(s);
@@ -67,7 +94,7 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
-    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance]\n");
+    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance | cool [ON OFF]]\n");
     IOObjectRelease(s);
     return 2;
 }
