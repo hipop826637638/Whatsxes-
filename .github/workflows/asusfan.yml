@@ -45,7 +45,9 @@ jobs:
           cp tools/asusfan/Info.plist "$K/Info.plist"
           plutil -lint "$K/Info.plist"
           file "$K/MacOS/AsusFan"
-          nm "$K/MacOS/AsusFan" | grep -E "kmod_info|AsusFan.*MetaClass" | head
+          nm "$K/MacOS/AsusFan" | grep -E " _kmod_info$| __realmain$"
+          nm "$K/MacOS/AsusFan" | grep -q " _kmod_info$"
+          otool -l "$K/MacOS/AsusFan" | grep -A2 LC_BUILD_VERSION | head -4
           nm -u "$K/MacOS/AsusFan" | head -40
       - name: Build CLI
         run: |
