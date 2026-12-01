@@ -8,9 +8,11 @@
  *   asusfan cool [ON OFF]        Performance, plus fans at full speed from ON
  *                                degrees C until the CPU is back at OFF
  *                                (default 75 / 65)
+ *   asusfan max                  Performance with the fans at full speed until
+ *                                another mode is chosen
  *
  * The mode lasts until the next restart; add asusfan=0/1/2/3 to boot-args to
- * pick it at boot (0 standard, 1 whisper, 2 performance, 3 cool), and
+ * pick it at boot (0 standard, 1 whisper, 2 performance, 3 cool, 4 max), and
  * asusfanon=/asusfanoff= for the cool thresholds.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -67,8 +69,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "watch")) {
         for (;;) { show(s); fflush(stdout); sleep(2); }
     }
-    static const char *modes[] = {"standard", "whisper", "performance", "cool"};
-    for (int m = 0; m < 4; m++) {
+    static const char *modes[] = {"standard", "whisper", "performance", "cool", "max"};
+    for (int m = 0; m < 5; m++) {
         if ((argc == 2 || (m == 3 && argc == 4)) && !strcmp(argv[1], modes[m])) {
             CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &m);
@@ -94,7 +96,7 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
-    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance | cool [ON OFF]]\n");
+    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance | cool [ON OFF] | max]\n");
     IOObjectRelease(s);
     return 2;
 }

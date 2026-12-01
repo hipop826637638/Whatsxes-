@@ -15,6 +15,8 @@
  * are switched to full speed (DEVS 0x00110013 = 1, the switch Linux asus-wmi
  * uses for pwm1_enable 0); at FanBoostOff they go back to the firmware's own
  * control. The firmware offers no finer curve than that on this model.
+ * Mode 4, "max", is Performance with the fans held at full speed until
+ * another mode is chosen (re-applied after wake).
  * Leaving the mode, stopping, sleeping or shutting down always hands the fans
  * back to the firmware.
  *
@@ -49,6 +51,7 @@ static const uint32_t kDevGpuFan = 0x00110014;
 static const uint32_t kDevPolicy = 0x00110019;
 static const uint32_t kPollMs = 2000;
 static const uint32_t kModeCool = 3;
+static const uint32_t kModeMax = 4;   // Performance + fans held at full speed
 static const uint32_t kMsrTempTarget = 0x1A2;
 static const uint32_t kMsrPkgThermStatus = 0x1B1;
 
@@ -58,6 +61,7 @@ static const char *modeName(uint32_t m) {
         case 1: return "whisper";
         case 2: return "performance";
         case 3: return "cool";
+        case 4: return "max";
         default: return "unknown";
     }
 }
@@ -141,11 +145,12 @@ void AsusFan::refresh() {
     setProperty("CPUTemp", t, 32);
     setProperty("CPUFanRPM", fanRpm(kDevCpuFan), 32);
     setProperty("GPUFanRPM", fanRpm(kDevGpuFan), 32);
+    if (mode == kModeMax && !fullSpeed) setFullSpeed(true);   // also re-applies after wake
     if (mode == kModeCool && t) {
         if (!fullSpeed && t >= boostOn) setFullSpeed(true);
         else if (fullSpeed && t <= boostOff) setFullSpeed(false);
     }
-    if (hasPolicy && mode != kModeCool) {
+    if (hasPolicy && mode != kModeCool && mode != kModeMax) {
         uint32_t v = 0;
         if (wmi(kDSTS, kDevPolicy, 0, &v)) mode = v & 0xFF;
     }
@@ -165,12 +170,13 @@ void AsusFan::onTimer(OSObject *owner, IOTimerEventSource *sender) {
 
 IOReturn AsusFan::setModeGated(uint32_t newMode) {
     if (!hasPolicy) return kIOReturnUnsupported;
-    if (newMode > kModeCool) return kIOReturnBadArgument;
-    uint32_t policy = newMode == kModeCool ? 2 : newMode;
+    if (newMode > kModeMax) return kIOReturnBadArgument;
+    uint32_t policy = newMode >= kModeCool ? 2 : newMode;
     uint32_t res = 0;
     if (!wmi(kDEVS, kDevPolicy, policy, &res)) return kIOReturnError;
-    if (newMode != kModeCool) setFullSpeed(false);
     mode = newMode;
+    if (newMode == kModeMax) setFullSpeed(true);
+    else if (newMode != kModeCool) setFullSpeed(false);
     LOG("fan mode -> %s (firmware answered %u)", modeName(mode), res);
     refresh();
     return kIOReturnSuccess;
@@ -256,7 +262,7 @@ bool AsusFan::start(IOService *provider) {
         uint32_t v = 0;
         if (wmi(kDSTS, kDevPolicy, 0, &v)) mode = v & 0xFF;
     }
-    if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= kModeCool)
+    if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= kModeMax)
         gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(bootMode)));
 
     static IOPMPowerState states[2] = {
@@ -304,11 +310,11 @@ IOReturn AsusFan::setProperties(OSObject *properties) {
     if (auto n = OSDynamicCast(OSNumber, dict->getObject("FanMode"))) {
         mode = n->unsigned32BitValue();
     } else if (auto s = OSDynamicCast(OSString, dict->getObject("FanMode"))) {
-        for (uint32_t m = 0; m <= kModeCool; m++)
+        for (uint32_t m = 0; m <= kModeMax; m++)
             if (s->isEqualTo(modeName(m))) mode = m;
     } else {
         return kIOReturnUnsupported;
     }
-    if (mode > kModeCool) return kIOReturnBadArgument;
+    if (mode > kModeMax) return kIOReturnBadArgument;
     return gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)));
 }
