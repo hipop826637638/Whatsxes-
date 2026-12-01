@@ -15504,8 +15504,10 @@ static const uint32_t display13ScaleDiagRegs[]={
  // Live surface (flip completion), cursor base, PLANE_CTL async bit context.
  0x701AC,0x70084,0x7008C};
 // Software counters appended after the registers of every sample: display
-// interrupts, pipe A vblanks, flips and underruns (low 32 bits).
-static constexpr unsigned display13ScaleDiagExtra=4;
+// interrupts, pipe A vblanks, flips and underruns (low 32 bits), then the
+// GGTT PTE (low, high dword) for 8 pages spread over the live primary surface
+// (PLANE_SURFLIVE + k * surface bytes / 8). Bit 0 of the low dword is valid.
+static constexpr unsigned display13ScaleDiagExtra=4+16;
 static constexpr unsigned display13ScaleDiagCount=sizeof(display13ScaleDiagRegs)/sizeof(display13ScaleDiagRegs[0]);
 static uint32_t display13ScaleDiagRing[2+16*(display13ScaleDiagCount+1+display13ScaleDiagExtra)];
 static uint32_t display13ScaleDiagTicks;
@@ -15520,6 +15522,19 @@ static void display13ScaleDiagTick(thread_call_param_t,thread_call_param_t) {
   {
    const auto &q=display13FBIRQ.state;auto x=e+1+display13ScaleDiagCount;
    x[0]=uint32_t(q.interrupts);x[1]=uint32_t(q.vblanks[0]);x[2]=uint32_t(q.flips[0]);x[3]=uint32_t(q.underruns[0]);
+   // GGTT PTEs at BAR+8 MiB, 8 bytes per 4 KiB page, as the panel snapshot reads them.
+   const uint32_t live=*reinterpret_cast<volatile uint32_t *>(va+0x701AC)&~0xFFFU;
+   const uint32_t size=*reinterpret_cast<volatile uint32_t *>(va+0x70190);
+   const uint32_t stride=*reinterpret_cast<volatile uint32_t *>(va+0x70188)&0x7FF;
+   const uint64_t lines=((size>>16)&0x1FFF)+1;
+   const uint64_t bytes=stride && lines ? uint64_t(stride)*128*lines : 0; // Y-tile stride unit: 128 bytes
+   for(unsigned k=0;k<8;++k) {
+    const uint64_t g=uint64_t(live)+(bytes ? (bytes*k/8)&~0xFFFULL : 0);
+    uint64_t pte=UINT64_MAX;
+    if(live && g+4096<=0x100000000ULL && c.map->getLength()>=0x1000000)
+     pte=*reinterpret_cast<volatile uint64_t *>(va+0x800000+(g>>9));
+    x[4+2*k]=uint32_t(pte);x[5+2*k]=uint32_t(pte>>32);
+   }
   }
   // -wex-scale-nopsr (experiment): while the pipe A scaler is on, switch
   // PSR2 and PSR1 off (enable bit 31 of EDP_PSR2_CTL / EDP_PSR_CTL). The
