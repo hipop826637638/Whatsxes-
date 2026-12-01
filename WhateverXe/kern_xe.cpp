@@ -15354,6 +15354,36 @@ static void display13I2CProbe() {
  it->release();
  IORegistryEntry::getRegistryRoot()->setProperty("WEXI2CProbe",rec,sizeof(rec));
 }
+// -wex-scale-diag: read-only 1 s sampler of the pipe A scaler, plane,
+// watermark, DBUF and clock registers, kept as a ring of 16 samples in
+// WEXScaleDiag (header: sample count, registers per sample). Compares
+// unscaled and scaled (HiDPI below native) modes without any writes.
+static const uint32_t display13ScaleDiagRegs[]={
+ 0x6001C,0x60000,0x60004,0x60008,0x6000C,0x60010,0x60014,0x70030,0x45270,
+ 0x70180,0x70188,0x7018C,0x70190,0x7019C,0x701A4,0x701CC,0x7027C,0x7017C,
+ 0x70240,0x70244,0x70248,0x7024C,0x70250,0x70254,0x70258,0x7025C,0x70268,
+ 0x70080,0x70088,0x70140,0x70144,0x70148,0x7014C,0x70158,0x7015C,0x70168,
+ 0x68170,0x68174,0x68180,0x68184,0x68188,0x6818C,0x68190,0x68194,0x681A0,0x681A4,
+ 0x68270,0x68274,0x68280,0x68284,0x68288,0x6828C,0x68290,0x68294,
+ 0x46000,0x45008,0x44FE8,0x4438C,0x45400,0x70040,0x60100,0x60104};
+static constexpr unsigned display13ScaleDiagCount=sizeof(display13ScaleDiagRegs)/sizeof(display13ScaleDiagRegs[0]);
+static uint32_t display13ScaleDiagRing[2+16*(display13ScaleDiagCount+1)];
+static uint32_t display13ScaleDiagTicks;
+static thread_call_t display13ScaleDiagCall;
+static void display13ScaleDiagTick(thread_call_param_t,thread_call_param_t) {
+ auto &c=display13FBPower;
+ if(c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
+  const auto va=c.map->getVirtualAddress();
+  auto e=&display13ScaleDiagRing[2+(display13ScaleDiagTicks%16)*(display13ScaleDiagCount+1)];
+  e[0]=display13ScaleDiagTicks;
+  for(unsigned i=0;i<display13ScaleDiagCount;++i)e[1+i]=*reinterpret_cast<volatile uint32_t *>(va+display13ScaleDiagRegs[i]);
+  display13ScaleDiagRing[0]=++display13ScaleDiagTicks;display13ScaleDiagRing[1]=display13ScaleDiagCount;
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiag",display13ScaleDiagRing,sizeof(display13ScaleDiagRing));
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiagRegs",const_cast<uint32_t *>(display13ScaleDiagRegs),sizeof(display13ScaleDiagRegs));
+ }
+ uint64_t deadline=0;clock_interval_to_deadline(1,kSecondScale,&deadline);
+ thread_call_enter_delayed(display13ScaleDiagCall,deadline);
+}
 static void display13SamplerTick(thread_call_param_t,thread_call_param_t) {
  auto &c=display13FBPower;auto &q=display13FBIRQ;
  if(c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
@@ -15561,6 +15591,13 @@ uint32_t XE::wrapDisplay13EDPLightAudit(void *controller,void *fb,void *path,con
     display13NoASSRFn || display13BLProbe || display13NoGamma || display13Pattern || display13Fix2 || display13CRCTest ||
     display13PPS1Restore || display13OUITest || checkKernelArgument("-wex-i2c-reprobe");
    if(samplerWanted)display13SamplerCall=thread_call_allocate(display13SamplerTick,nullptr);
+   if(!display13ScaleDiagCall && checkKernelArgument("-wex-scale-diag")) {
+    display13ScaleDiagCall=thread_call_allocate(display13ScaleDiagTick,nullptr);
+    if(display13ScaleDiagCall) {
+     uint64_t deadline=0;clock_interval_to_deadline(5,kSecondScale,&deadline);
+     thread_call_enter_delayed(display13ScaleDiagCall,deadline);
+    }
+   }
    if(display13SamplerCall) {
     uint64_t deadline=0;clock_interval_to_deadline(5,kSecondScale,&deadline);
     thread_call_enter_delayed(display13SamplerCall,deadline);
