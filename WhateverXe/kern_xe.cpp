@@ -15500,18 +15500,27 @@ static const uint32_t display13ScaleDiagRegs[]={
  0x68270,0x68274,0x68280,0x68284,0x68288,0x6828C,0x68290,0x68294,
  0x46000,0x45008,0x44FE8,0x4438C,0x45400,0x70040,0x60100,0x60104,
  // PSR/PSR2 control and status, PSR2 manual tracking, PSR2 SU status, ALPM.
- 0x60800,0x60840,0x60900,0x60940,0x60910,0x60914,0x60918,0x6091C,0x60950,0x60954};
+ 0x60800,0x60840,0x60900,0x60940,0x60910,0x60914,0x60918,0x6091C,0x60950,0x60954,
+ // Live surface (flip completion), cursor base, PLANE_CTL async bit context.
+ 0x701AC,0x70084,0x7008C};
+// Software counters appended after the registers of every sample: display
+// interrupts, pipe A vblanks, flips and underruns (low 32 bits).
+static constexpr unsigned display13ScaleDiagExtra=4;
 static constexpr unsigned display13ScaleDiagCount=sizeof(display13ScaleDiagRegs)/sizeof(display13ScaleDiagRegs[0]);
-static uint32_t display13ScaleDiagRing[2+16*(display13ScaleDiagCount+1)];
+static uint32_t display13ScaleDiagRing[2+16*(display13ScaleDiagCount+1+display13ScaleDiagExtra)];
 static uint32_t display13ScaleDiagTicks;
 static thread_call_t display13ScaleDiagCall;
 static void display13ScaleDiagTick(thread_call_param_t,thread_call_param_t) {
  auto &c=display13FBPower;
  if(c.map && c.map->getVirtualAddress() && c.map->getLength()>=0x1000000) {
   const auto va=c.map->getVirtualAddress();
-  auto e=&display13ScaleDiagRing[2+(display13ScaleDiagTicks%16)*(display13ScaleDiagCount+1)];
+  auto e=&display13ScaleDiagRing[2+(display13ScaleDiagTicks%16)*(display13ScaleDiagCount+1+display13ScaleDiagExtra)];
   e[0]=display13ScaleDiagTicks;
   for(unsigned i=0;i<display13ScaleDiagCount;++i)e[1+i]=*reinterpret_cast<volatile uint32_t *>(va+display13ScaleDiagRegs[i]);
+  {
+   const auto &q=display13FBIRQ.state;auto x=e+1+display13ScaleDiagCount;
+   x[0]=uint32_t(q.interrupts);x[1]=uint32_t(q.vblanks[0]);x[2]=uint32_t(q.flips[0]);x[3]=uint32_t(q.underruns[0]);
+  }
   // -wex-scale-nopsr (experiment): while the pipe A scaler is on, switch
   // PSR2 and PSR1 off (enable bit 31 of EDP_PSR2_CTL / EDP_PSR_CTL). The
   // native driver re-enables self refresh on its own next transition.
@@ -15528,7 +15537,7 @@ static void display13ScaleDiagTick(thread_call_param_t,thread_call_param_t) {
     IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleNoPSR",rec,sizeof(rec));
    }
   }
-  display13ScaleDiagRing[0]=++display13ScaleDiagTicks;display13ScaleDiagRing[1]=display13ScaleDiagCount;
+  display13ScaleDiagRing[0]=++display13ScaleDiagTicks;display13ScaleDiagRing[1]=display13ScaleDiagCount+display13ScaleDiagExtra;
   IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiag",display13ScaleDiagRing,sizeof(display13ScaleDiagRing));
   IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiagRegs",const_cast<uint32_t *>(display13ScaleDiagRegs),sizeof(display13ScaleDiagRegs));
  }
