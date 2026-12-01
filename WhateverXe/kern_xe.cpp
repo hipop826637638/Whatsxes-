@@ -11206,6 +11206,26 @@ void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
     if(ready)restoreDisplay13Ports(controller);
 }
 
+// -wex-dbuf-full (ASUS UX7602ZM, ADL-P eDP on pipe A): the donor's own DDB
+// policy sizes the single primary for one 1024-block slice (40-1023) every
+// time it re-allocates, e.g. on a scaled/HiDPI mode change, while pipe A owns
+// slices S0/S1 (plannedLayout: 40-2048). With only 984 blocks the scaled
+// modes underrun pipe A (flicker, tearing, a stalling cursor). With the flag
+// a native request that starts at the planned primary start and ends inside
+// the planned range is widened to the whole planned range. Watermarks stay
+// as computed; a larger allocation only adds headroom under them.
+static int8_t display13DBUFFullFlag=-1;
+static bool display13DBUFFull() {
+	if(display13DBUFFullFlag<0)display13DBUFFullFlag=checkKernelArgument("-wex-dbuf-full")?1:0;
+	return display13DBUFFullFlag>0;
+}
+static Display13DBUF::Range display13DBUFFullTarget(const Display13DBUF::State &s,unsigned pipe) {
+	if(pipe!=0 || !display13DBUFFull())return Display13DBUF::invalidRange();
+	const auto plan=Display13DBUF::plannedLayout(s.capacity ? s.capacity : s.selected,pipe);
+	if(plan.status!=Display13DBUF::Status::Complete)return Display13DBUF::invalidRange();
+	return Display13DBUF::toHardware(s,pipe,plan.primary);
+}
+
 void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,bool wait) {
 	auto &c=display13FBPower;if(!c.lock)return;
 	auto fb=plane && plane->getMetaClass()->getClassSize()>=0x1C8 ? Display13FBMemory::field<IOService *>(plane,0x68) : nullptr;
@@ -11216,7 +11236,7 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
 	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	if(pipe>=3 || c.pipe[pipe].destroyingPath) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
-	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;
+	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;uint32_t widened=UINT32_MAX;
 	auto path=fb ? Display13FBMemory::field<OSObject *>(plane,0x70) : nullptr;
 	const auto binding=adlnInspectPathBinding(fb,path,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 	const bool associated=binding.status==TGLFBBinding::Status::Complete && binding.pipe==pipe &&
@@ -11226,6 +11246,8 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 		Display13FBDBUFIO io {c.map};
 		status=Display13DBUF::bindOffPipe(io,c.dbuf,pipe);
 		if(status==Display13DBUF::Status::Complete) {
+			const auto full=display13DBUFFullTarget(c.dbuf,pipe);
+			if(Display13DBUF::valid(full) && start==full.start && end<4096 && end+1<full.end) {widened=end;end=full.end-1;}
             const auto absolute=end<4096 && start<=end ? Display13DBUF::toAbsolute(c.dbuf,pipe,{start,end+1}) : Display13DBUF::invalidRange();
             status=Display13DBUF::valid(absolute) ? Display13DBUF::preparePrimary(io,c.dbuf,absolute.start,absolute.end-1,pipe) : Display13DBUF::Status::Range;
         }
@@ -11250,8 +11272,10 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 	record[8]=c.dbuf.consumers;record[9]=c.dbuf.unretired;record[10]=c.dbuf.requested;
 	record[11]=c.dbuf.powered;record[12]=c.dbuf.owned;record[13]=c.dbuf.updating;record[16]=pipe;record[17]=binding.ddi;
     record[18]=Display13DBUF::mbusBase(c.dbuf,pipe);record[19]=Display13DBUF::pendingHardwareRaw(c.dbuf,pipe);
+	record[14]=widened;record[15]=widened!=UINT32_MAX;
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBPrimaryDBUF",pipe,record,sizeof(record));
+	if(widened!=UINT32_MAX)adlnPublishMemory("WEXDBUFFullWidened",pipe,record,sizeof(record));
 }
 
 void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value) {
@@ -11276,7 +11300,16 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 		Display13WM::supportedRGBControl(Display13FBMemory::field<uint32_t>(plane,0x100)) && adlnWriterMappingBound();
 	if(callbackXE->display13FBDBUFHooksReady && associated && c.engineEnabled && !c.memoryFaulted && !c.clockFaulted &&
 		!c.bridge.state.faulted && !c.watermarkFaulted && !c.pipe[pipe].destroyingPath && !c.pipe[pipe].wmProgramming && !c.pipe[pipe].wmCommitting) {
-		Display13FBDBUFIO io {c.map};const auto range=Display13DBUF::hardwareRange(c.dbuf,pipe,value);
+		Display13FBDBUFIO io {c.map};
+		const auto full=display13DBUFFullTarget(c.dbuf,pipe);const auto native=Display13DBUF::decode(value);
+		if(Display13DBUF::valid(full) && native.end && native.start==full.start && native.end<full.end) {
+			// Keep the plane's software copy equal to the register, as the
+			// donor's own writer does, so later readbacks still match.
+			value=Display13DBUF::encoded(full);
+			*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(plane)+0x10C)=value;
+			adlnPublishMemory("WEXDBUFFullPlanar",pipe,&value,sizeof(value));
+		}
+		const auto range=Display13DBUF::hardwareRange(c.dbuf,pipe,value);
 		status=Display13DBUF::bindOffPipe(io,c.dbuf,pipe);
 		if(status==Display13DBUF::Status::Complete)status=Display13DBUF::valid(range) ? Display13DBUF::preparePrimary(io,c.dbuf,range.start,range.end-1,pipe) : Display13DBUF::Status::Range;
 		if(status==Display13DBUF::Status::Complete) {

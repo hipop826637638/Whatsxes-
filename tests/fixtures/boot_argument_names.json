@@ -170,5 +170,6 @@
   "-wex-i2c-reprobe": [],
   "-wex-i2c-trace": [],
   "-wex-i2c-irqfix": [],
-  "-wex-panel-diag": []
+  "-wex-panel-diag": [],
+  "-wex-dbuf-full": []
 }
