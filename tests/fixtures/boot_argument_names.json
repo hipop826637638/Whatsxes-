@@ -172,5 +172,6 @@
   "-wex-i2c-irqfix": [],
   "-wex-panel-diag": [],
   "-wex-dbuf-full": [],
-  "-wex-scale-diag": []
+  "-wex-scale-diag": [],
+  "-wex-scale-nopsr": []
 }

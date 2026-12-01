@@ -15365,7 +15365,9 @@ static const uint32_t display13ScaleDiagRegs[]={
  0x70080,0x70088,0x70140,0x70144,0x70148,0x7014C,0x70158,0x7015C,0x70168,
  0x68170,0x68174,0x68180,0x68184,0x68188,0x6818C,0x68190,0x68194,0x681A0,0x681A4,
  0x68270,0x68274,0x68280,0x68284,0x68288,0x6828C,0x68290,0x68294,
- 0x46000,0x45008,0x44FE8,0x4438C,0x45400,0x70040,0x60100,0x60104};
+ 0x46000,0x45008,0x44FE8,0x4438C,0x45400,0x70040,0x60100,0x60104,
+ // PSR/PSR2 control and status, PSR2 manual tracking, PSR2 SU status, ALPM.
+ 0x60800,0x60840,0x60900,0x60940,0x60910,0x60914,0x60918,0x6091C,0x60950,0x60954};
 static constexpr unsigned display13ScaleDiagCount=sizeof(display13ScaleDiagRegs)/sizeof(display13ScaleDiagRegs[0]);
 static uint32_t display13ScaleDiagRing[2+16*(display13ScaleDiagCount+1)];
 static uint32_t display13ScaleDiagTicks;
@@ -15377,6 +15379,22 @@ static void display13ScaleDiagTick(thread_call_param_t,thread_call_param_t) {
   auto e=&display13ScaleDiagRing[2+(display13ScaleDiagTicks%16)*(display13ScaleDiagCount+1)];
   e[0]=display13ScaleDiagTicks;
   for(unsigned i=0;i<display13ScaleDiagCount;++i)e[1+i]=*reinterpret_cast<volatile uint32_t *>(va+display13ScaleDiagRegs[i]);
+  // -wex-scale-nopsr (experiment): while the pipe A scaler is on, switch
+  // PSR2 and PSR1 off (enable bit 31 of EDP_PSR2_CTL / EDP_PSR_CTL). The
+  // native driver re-enables self refresh on its own next transition.
+  static int8_t noPSR=-1;if(noPSR<0)noPSR=checkKernelArgument("-wex-scale-nopsr")?1:0;
+  if(noPSR) {
+   auto reg=[&](uint32_t r)->volatile uint32_t &{return *reinterpret_cast<volatile uint32_t *>(va+r);};
+   const uint32_t ps=reg(0x68180);
+   if(ps!=UINT32_MAX && (ps&0x80000000U)) {
+    const uint32_t psr2=reg(0x60900),psr1=reg(0x60800);
+    static uint32_t cleared=0;
+    if(psr2!=UINT32_MAX && (psr2&0x80000000U)) {reg(0x60900)=psr2&~0x80000000U;++cleared;}
+    if(psr1!=UINT32_MAX && (psr1&0x80000000U)) {reg(0x60800)=psr1&~0x80000000U;++cleared;}
+    uint32_t rec[5]={display13ScaleDiagTicks,ps,psr2,psr1,cleared};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleNoPSR",rec,sizeof(rec));
+   }
+  }
   display13ScaleDiagRing[0]=++display13ScaleDiagTicks;display13ScaleDiagRing[1]=display13ScaleDiagCount;
   IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiag",display13ScaleDiagRing,sizeof(display13ScaleDiagRing));
   IORegistryEntry::getRegistryRoot()->setProperty("WEXScaleDiagRegs",const_cast<uint32_t *>(display13ScaleDiagRegs),sizeof(display13ScaleDiagRegs));
