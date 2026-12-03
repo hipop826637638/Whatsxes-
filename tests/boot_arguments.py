@@ -61,8 +61,9 @@ bool checkKernelArgument(const char *name) { return args.count(name); }
 #define SYSLOG(...) ((void)0)
 #define IOLog(...) ((void)0)
 static bool display13Offline;
-static int kextIntelTGLFb, kextAppleIntelTGLCompat, kextIntelTGL;
-static struct { void onKextLoadForce(int *) {} } lilu;
+static int kextIntelTGLFb, kextAppleIntelTGLCompat, kextIntelTGL, kextVoodooI2C;
+static void *vi2cOnLoad=nullptr;
+static struct { void onKextLoadForce(int *) {} void onKextLoadForce(int *,unsigned long,void *,void *) {} } lilu;
 struct XE {
  XELP::Profile xeProfile;
  bool tglGT2Detected=false,tglGT2Ready=false;
