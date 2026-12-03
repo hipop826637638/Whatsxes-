@@ -10,6 +10,9 @@
  *                                (default 75 / 65)
  *   asusfan max                  Performance with the fans at full speed until
  *                                another mode is chosen
+ *   asusfan charge N             stop charging the battery at N % (20-100,
+ *                                100 = no limit); add asuschg=N to boot-args
+ *                                to keep it after a restart
  *
  * The mode lasts until the next restart; add asusfan=0/1/2/3 to boot-args to
  * pick it at boot (0 standard, 1 whisper, 2 performance, 3 cool, 4 max), and
@@ -59,6 +62,8 @@ static void show(io_service_t s) {
                v == kCFBooleanTrue ? ", fans at FULL now" : "");
         if (v) CFRelease(v);
     }
+    long chg = numProp(s, "ChargeLimit");
+    if (chg > 0) printf("   charge limit %ld%%", chg);
     printf("\n");
 }
 
@@ -68,6 +73,21 @@ int main(int argc, char **argv) {
     if (argc == 1) { show(s); IOObjectRelease(s); return 0; }
     if (argc == 2 && !strcmp(argv[1], "watch")) {
         for (;;) { show(s); fflush(stdout); sleep(2); }
+    }
+    if (argc == 3 && !strcmp(argv[1], "charge")) {
+        int pct = atoi(argv[2]);
+        if (pct < 20 || pct > 100) { fprintf(stderr, "charge limit: 20-100 (100 = no limit)\n"); IOObjectRelease(s); return 2; }
+        CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &pct);
+        CFDictionarySetValue(d, CFSTR("ChargeLimit"), n);
+        CFRelease(n);
+        kern_return_t r = IORegistryEntrySetCFProperties(s, d);
+        CFRelease(d);
+        if (r != KERN_SUCCESS) { fprintf(stderr, "could not set the charge limit (0x%x)\n", r); IOObjectRelease(s); return 1; }
+        usleep(300000);
+        show(s);
+        IOObjectRelease(s);
+        return 0;
     }
     static const char *modes[] = {"standard", "whisper", "performance", "cool", "max"};
     for (int m = 0; m < 5; m++) {
@@ -96,7 +116,7 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
-    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance | cool [ON OFF] | max]\n");
+    fprintf(stderr, "usage: asusfan [watch | standard | whisper | performance | cool [ON OFF] | max | charge N]\n");
     IOObjectRelease(s);
     return 2;
 }

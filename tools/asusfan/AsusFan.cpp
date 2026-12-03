@@ -20,13 +20,19 @@
  * Leaving the mode, stopping, sleeping or shutting down always hands the fans
  * back to the firmware.
  *
+ *   0x00120057  battery charge limit (DEVS with a percentage, as MyASUS
+ *               "battery care" and Linux charge_control_end_threshold do).
+ *               The EC can forget it, so it is applied at boot and again
+ *               after every wake. 100 means no limit.
+ *
  * Registry properties (ioreg -rc AsusFan):
  *   CPUFanRPM, GPUFanRPM, CPUTemp, FanMode, FanModeName, FanBoostOn,
- *   FanBoostOff, FanFullSpeed
- * Set from user space with IORegistryEntrySetCFProperties: "FanMode" (0-3 or
- * a name), "FanBoostOn" / "FanBoostOff" (degrees C) - tools/asusfan/asusfan.c.
+ *   FanBoostOff, FanFullSpeed, ChargeLimit
+ * Set from user space with IORegistryEntrySetCFProperties: "FanMode" (0-4 or
+ * a name), "FanBoostOn" / "FanBoostOff" (degrees C), "ChargeLimit" (20-100)
+ * - tools/asusfan/asusfan.c.
  * Boot arguments: asusfan=N picks the mode at boot, asusfanon=/asusfanoff=
- * the thresholds.
+ * the thresholds, asuschg=N the charge limit (20-100).
  */
 
 #include <IOKit/IOService.h>
@@ -49,6 +55,7 @@ static const uint32_t kDEVS = 0x53564544;
 static const uint32_t kDevCpuFan = 0x00110013;
 static const uint32_t kDevGpuFan = 0x00110014;
 static const uint32_t kDevPolicy = 0x00110019;
+static const uint32_t kDevChargeLimit = 0x00120057;
 static const uint32_t kPollMs = 2000;
 static const uint32_t kModeCool = 3;
 static const uint32_t kModeMax = 4;   // Performance + fans held at full speed
@@ -78,6 +85,8 @@ class AsusFan : public IOService {
     bool fullSpeed {false};
     uint32_t boostOn {75}, boostOff {65};
     uint32_t tjMax {100};
+    uint32_t chargeLimit {0};   // 0: never set, leave the firmware alone
+    volatile bool chargePending {false};
 
     uint32_t cpuTemp();
     void setFullSpeed(bool on);
@@ -89,6 +98,8 @@ class AsusFan : public IOService {
     uint32_t fanRpm(uint32_t dev);
     void refresh();
     IOReturn setModeGated(uint32_t mode);
+    IOReturn setChargeLimit(uint32_t pct);
+    static IOReturn gatedCharge(OSObject *owner, void *a0, void *, void *, void *);
     static void onTimer(OSObject *owner, IOTimerEventSource *sender);
     static IOReturn gatedSetMode(OSObject *owner, void *arg0, void *, void *, void *);
 
@@ -146,6 +157,7 @@ void AsusFan::refresh() {
     setProperty("CPUFanRPM", fanRpm(kDevCpuFan), 32);
     setProperty("GPUFanRPM", fanRpm(kDevGpuFan), 32);
     if (mode == kModeMax && !fullSpeed) setFullSpeed(true);   // also re-applies after wake
+    if (chargePending && chargeLimit) setChargeLimit(chargeLimit);  // after wake
     if (mode == kModeCool && t) {
         if (!fullSpeed && t >= boostOn) setFullSpeed(true);
         else if (fullSpeed && t <= boostOff) setFullSpeed(false);
@@ -198,9 +210,30 @@ IOReturn AsusFan::gatedThresholds(OSObject *owner, void *a0, void *a1, void *, v
 
 IOReturn AsusFan::setPowerState(unsigned long state, IOService *) {
     // Hand the fans back to the firmware across sleep; refresh() re-applies
-    // the cool rule after wake.
+    // the cool rule and the charge limit after wake.
     if (state == 0 && gate) gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &AsusFan::sleepGated));
+    else if (state != 0) chargePending = true;
     return kIOPMAckImplied;
+}
+
+IOReturn AsusFan::setChargeLimit(uint32_t pct) {
+    if (pct < 20 || pct > 100) return kIOReturnBadArgument;
+    uint32_t res = 0;
+    chargePending = false;
+    if (!wmi(kDEVS, kDevChargeLimit, pct, &res)) {
+        LOG("charge limit %u%%: WMNB call failed", pct);
+        return kIOReturnError;
+    }
+    if (pct != chargeLimit) LOG("charge limit -> %u%% (firmware answered %u)", pct, res);
+    chargeLimit = pct;
+    setProperty("ChargeLimit", chargeLimit, 32);
+    return kIOReturnSuccess;
+}
+
+IOReturn AsusFan::gatedCharge(OSObject *owner, void *a0, void *, void *, void *) {
+    auto self = OSDynamicCast(AsusFan, owner);
+    if (!self) return kIOReturnError;
+    return self->setChargeLimit((uint32_t)(uintptr_t)a0);
 }
 
 void AsusFan::systemWillShutdown(IOOptionBits spec) {
@@ -264,6 +297,9 @@ bool AsusFan::start(IOService *provider) {
     }
     if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= kModeMax)
         gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(bootMode)));
+    uint32_t chg = 0;
+    if (PE_parse_boot_argn("asuschg", &chg, sizeof(chg)) && chg >= 20 && chg <= 100)
+        gate->runAction(&AsusFan::gatedCharge, (void *)(uintptr_t)chg);
 
     static IOPMPowerState states[2] = {
         {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -299,6 +335,10 @@ void AsusFan::stop(IOService *provider) {
 IOReturn AsusFan::setProperties(OSObject *properties) {
     auto dict = OSDynamicCast(OSDictionary, properties);
     if (!dict) return kIOReturnBadArgument;
+    if (auto c = OSDynamicCast(OSNumber, dict->getObject("ChargeLimit"))) {
+        IOReturn r = gate->runAction(&AsusFan::gatedCharge, (void *)(uintptr_t)c->unsigned32BitValue());
+        if (r != kIOReturnSuccess || (!dict->getObject("FanMode") && !dict->getObject("FanBoostOn") && !dict->getObject("FanBoostOff"))) return r;
+    }
     auto on = OSDynamicCast(OSNumber, dict->getObject("FanBoostOn"));
     auto off = OSDynamicCast(OSNumber, dict->getObject("FanBoostOff"));
     if (on || off) {
