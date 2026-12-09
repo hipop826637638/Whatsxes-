@@ -23,16 +23,18 @@
  *   0x00120057  battery charge limit (DEVS with a percentage, as MyASUS
  *               "battery care" and Linux charge_control_end_threshold do).
  *               The EC can forget it, so it is applied at boot and again
- *               after every wake. 100 means no limit.
+ *               after every wake. 100 means no limit. On the UX7602ZM the
+ *               EC only honours the MyASUS presets 60 / 80 / 100 and
+ *               silently ignores other values, so only those are accepted.
  *
  * Registry properties (ioreg -rc AsusFan):
  *   CPUFanRPM, GPUFanRPM, CPUTemp, FanMode, FanModeName, FanBoostOn,
  *   FanBoostOff, FanFullSpeed, ChargeLimit
  * Set from user space with IORegistryEntrySetCFProperties: "FanMode" (0-4 or
- * a name), "FanBoostOn" / "FanBoostOff" (degrees C), "ChargeLimit" (20-100)
+ * a name), "FanBoostOn" / "FanBoostOff" (degrees C), "ChargeLimit" (60, 80 or 100)
  * - tools/asusfan/asusfan.c.
  * Boot arguments: asusfan=N picks the mode at boot, asusfanon=/asusfanoff=
- * the thresholds, asuschg=N the charge limit (20-100).
+ * the thresholds, asuschg=N the charge limit (60, 80 or 100).
  */
 
 #include <IOKit/IOService.h>
@@ -217,7 +219,7 @@ IOReturn AsusFan::setPowerState(unsigned long state, IOService *) {
 }
 
 IOReturn AsusFan::setChargeLimit(uint32_t pct) {
-    if (pct < 20 || pct > 100) return kIOReturnBadArgument;
+    if (pct != 60 && pct != 80 && pct != 100) return kIOReturnBadArgument;
     uint32_t res = 0;
     chargePending = false;
     if (!wmi(kDEVS, kDevChargeLimit, pct, &res)) {
@@ -298,7 +300,7 @@ bool AsusFan::start(IOService *provider) {
     if (hasPolicy && PE_parse_boot_argn("asusfan", &bootMode, sizeof(bootMode)) && bootMode <= kModeMax)
         gate->runAction(&AsusFan::gatedSetMode, reinterpret_cast<void *>(static_cast<uintptr_t>(bootMode)));
     uint32_t chg = 0;
-    if (PE_parse_boot_argn("asuschg", &chg, sizeof(chg)) && chg >= 20 && chg <= 100)
+    if (PE_parse_boot_argn("asuschg", &chg, sizeof(chg)) && (chg == 60 || chg == 80 || chg == 100))
         gate->runAction(&AsusFan::gatedCharge, (void *)(uintptr_t)chg);
 
     static IOPMPowerState states[2] = {

@@ -10,9 +10,10 @@
  *                                (default 75 / 65)
  *   asusfan max                  Performance with the fans at full speed until
  *                                another mode is chosen
- *   asusfan charge N             stop charging the battery at N % (20-100,
- *                                100 = no limit); add asuschg=N to boot-args
- *                                to keep it after a restart
+ *   asusfan charge N             stop charging the battery at N %: 60, 80 or
+ *                                100 (no limit), the MyASUS presets - the EC
+ *                                ignores other values; add asuschg=N to
+ *                                boot-args to keep it after a restart
  *
  * The mode lasts until the next restart; add asusfan=0/1/2/3 to boot-args to
  * pick it at boot (0 standard, 1 whisper, 2 performance, 3 cool, 4 max), and
@@ -76,7 +77,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && !strcmp(argv[1], "charge")) {
         int pct = atoi(argv[2]);
-        if (pct < 20 || pct > 100) { fprintf(stderr, "charge limit: 20-100 (100 = no limit)\n"); IOObjectRelease(s); return 2; }
+        if (pct != 60 && pct != 80 && pct != 100) { fprintf(stderr, "charge limit: 60, 80 or 100 (the only values this laptop's battery controller accepts; 100 = no limit)\n"); IOObjectRelease(s); return 2; }
         CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &pct);
         CFDictionarySetValue(d, CFSTR("ChargeLimit"), n);
