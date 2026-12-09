@@ -1,0 +1,81 @@
+name: ForbiddenItlwm llw0 test build (Sequoia)
+
+# Builds retropineaple/ForbiddenItlwm pull request #72 (llw0, the low latency AWDL companion
+# interface, -itlawdlllw) for macOS Sequoia 15.8.x, using that tree's own build scripts.
+# Experimental: for testing iPhone Mirroring (Mirra) on the UX7602ZM. Never load on another macOS.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref to build'
+        required: false
+        default: 'refs/pull/72/head'
+  push:
+    paths:
+      - '.github/workflows/forbiddenitlwm-llw0.yml'
+
+permissions:
+  contents: read
+
+env:
+  MACKERNELSDK_REV: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+  LILU_VERSION: '1.7.2'
+
+jobs:
+  sequoia:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out ForbiddenItlwm
+        run: |
+          ref="${{ github.event.inputs.ref }}"
+          [ -n "$ref" ] || ref="refs/pull/72/head"
+          git init -q src
+          cd src
+          git remote add origin https://github.com/retropineaple/ForbiddenItlwm.git
+          git fetch -q --depth 1 origin "$ref"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Building %H %s'
+
+      - name: Fetch MacKernelSDK (pinned)
+        working-directory: src
+        run: |
+          git clone --quiet https://github.com/acidanthera/MacKernelSDK MacKernelSDK
+          git -C MacKernelSDK checkout --quiet "${MACKERNELSDK_REV}"
+
+      - name: Build ForbiddenItlwm.kext (Sequoia)
+        working-directory: src
+        run: python3 tools/build.py --target sequoia -j 4
+
+      - name: Check Apple's AWDL function table against the build
+        working-directory: src
+        run: python3 tools/abi/audit_vtable.py --target sequoia --build build --lifecycle-overrides
+
+      - name: Fetch Lilu DEBUG (BTLEAdvFixup headers)
+        working-directory: src
+        run: |
+          mkdir -p btle-tree
+          cp -R MacKernelSDK btle-tree/MacKernelSDK
+          curl -fsSL -o lilu.zip "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+          unzip -q lilu.zip -d btle-tree
+
+      - name: Build BTLEAdvFixup.kext (Sequoia)
+        working-directory: src
+        run: python3 tools/build_btleadv.py --target sequoia --tree btle-tree --out build-btleadv
+
+      - name: Pack
+        working-directory: src
+        run: |
+          mkdir -p ../out/ForbiddenItlwm-llw0-Sequoia
+          cp -R build/ForbiddenItlwm.kext ../out/ForbiddenItlwm-llw0-Sequoia/
+          cp -R build-btleadv/BTLEAdvFixup.kext ../out/ForbiddenItlwm-llw0-Sequoia/
+          git log -1 --format='%H %s' > ../out/ForbiddenItlwm-llw0-Sequoia/SOURCE.txt
+          cp docs/BOOT-FLAGS.md ../out/ForbiddenItlwm-llw0-Sequoia/ || true
+          cd ../out && zip -qry ForbiddenItlwm-llw0-Sequoia.zip ForbiddenItlwm-llw0-Sequoia
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForbiddenItlwm-llw0-Sequoia
+          path: out/ForbiddenItlwm-llw0-Sequoia.zip
+          if-no-files-found: error

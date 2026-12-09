@@ -1,0 +1,68 @@
+name: VoodooI2C polling build
+
+# Builds VoodooI2C (pinned upstream commit with Alder Lake LPSS IDs) with
+# tools/voodooi2c/polling.patch: when a controller's interrupt cannot be
+# registered (ASUS UX7602ZM I2C1 is routed to GSI 52, beyond the 48 IO-APIC
+# vectors macOS exposes), transfers poll the controller from the gated thread
+# instead of the bus being abandoned.
+
+on:
+  push:
+    paths:
+      - 'tools/voodooi2c/**'
+      - '.github/workflows/voodooi2c-polling.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build patched VoodooI2C
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wex
+          persist-credentials: false
+      - name: Checkout VoodooI2C
+        uses: actions/checkout@v4
+        with:
+          repository: VoodooI2C/VoodooI2C
+          ref: 927797d4fcf5aaf2f4ccddd3daafd93f53d3adbf
+          path: VoodooI2C
+          submodules: recursive
+          persist-credentials: false
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: VoodooI2C/MacKernelSDK
+          persist-credentials: false
+      - name: Apply polling patch
+        working-directory: VoodooI2C
+        run: git apply --verbose ../wex/tools/voodooi2c/polling.patch
+      - name: Bootstrap
+        working-directory: VoodooI2C
+        env:
+          PROJECT_TYPE: KEXT
+          JOB_TYPE: BUILD
+        run: |
+          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/ocbuild/master/ci-bootstrap.sh) && eval "$src" || exit 1
+          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/VoodooInput/master/VoodooInput/Scripts/bootstrap.sh) && eval "$src" && mv VoodooInput Dependencies
+      - name: Build Release
+        working-directory: VoodooI2C
+        run: xcodebuild -workspace VoodooI2C.xcworkspace -scheme VoodooI2C -derivedDataPath build -jobs 1 -configuration Release
+      - name: Check patch is in the binary
+        working-directory: VoodooI2C
+        run: |
+          set -e
+          k=$(find build/Build/Products/Release -name VoodooI2C.kext -maxdepth 2 | head -1)
+          strings "$k/Contents/MacOS/VoodooI2C" | grep -q "polling the controller instead"
+          grep -q 0x51e88086 "$k/Contents/Info.plist"
+          echo "OK: $k"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoodooI2C-polling
+          path: VoodooI2C/build/Build/Products/Release/*.zip
