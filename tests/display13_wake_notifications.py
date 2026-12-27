@@ -42,13 +42,15 @@ struct XE {
 };
 FUNCTION
 template<class T> void put(IOService &fb,unsigned offset,T value){memcpy(fb.bytes+offset,&value,sizeof(value));}
-unsigned wakes[3]{},ons[3]{}; bool powerThread=true;
+unsigned wakes[3]{},ons[3]{}; bool powerThread=true;uint32_t *advanceOnPower=nullptr;
 uint32_t event(IOService *fb,int what,void *arg){
  assert(!held);
  if(!powerThread)return 0; // handleEvent's successful no-delivery path
  const auto i=Display13FBMemory::field<uint32_t>(fb,0x1DC);
  if(what==4){assert(arg==reinterpret_cast<void*>(1));++wakes[i];fb->bytes[0x199]|=0x20;}
- else {assert(what==8 && !arg);++ons[i];}
+ else {assert(what==8 && !arg);++ons[i];
+  if(advanceOnPower){++*advanceOnPower;advanceOnPower=nullptr;}
+ }
  return 0;
 }
 int main(){
@@ -83,6 +85,18 @@ int main(){
  reset(false);xe.adlnOutputWiring.dsi=true;powerThread=false;
  assert(!xe.finishDisplay13SystemWake(&fb[0]));assert(!wakes[0]);
  powerThread=true;assert(xe.finishDisplay13SystemWake(&fb[0]));assert(wakes[0]==1);
+ // DidPowerOn can itself trigger a new restore. The old callback must
+ // leave the new DSI power obligation intact and skip its peers.
+ reset(false);advanceOnPower=&xe.display13FBPower.restoreEpoch;
+ const auto onCount=xe.dsiPowerOnEvents;
+ assert(!xe.finishDisplay13SystemWake(&fb[0]));
+ assert(wakes[0]==1 && ons[0]==1 && !wakes[2] && xe.dsiPowerOffNotified);
+ assert(xe.dsiPowerOnEvents==onCount && fb[0].refs==1);
+ fb[0].bytes[0x199]=0;
+ assert(xe.finishDisplay13SystemWake(&fb[0]));
+ assert(xe.finishDisplay13SystemWake(&fb[0]));
+ assert(wakes[0]==2 && ons[0]==2 && wakes[2]==1 && !xe.dsiPowerOffNotified);
+ assert(xe.dsiPowerOnEvents==onCount+1 && fb[0].refs==1);
  assert(!xe.displayWakeEventBusy && !held);
  puts("production wake notification ownership: OK");
 }

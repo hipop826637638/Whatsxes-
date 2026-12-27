@@ -42,6 +42,7 @@ struct {IOLock *lock=nullptr;uint32_t restoreEpoch=0;}display13FBPower;
 bool dsiModeTarget(IOService*){assert(false);return false;}
 bool dsiLifecycleTarget(IOService*,OSObject*){assert(false);return false;}
 bool dsiNativeUpdateAllowed(IOService*){assert(false);return false;}
+bool changeDuringPorts=false,changeDuringWake=false;
 bool hardwareReady=true,portsReady=true;unsigned nativeCalls=0;uint32_t nativeResult=0;
 uint32_t nativePower(IOService*,uint32_t);
 struct XE {
@@ -56,7 +57,9 @@ struct XE {
  uint32_t displayWakeEventBusy=0,displayWakeEventEpoch=0,displayWakeEventErrors=0,displayWakeEventPhase[3]{};
  bool resumeDSIPath(IOService*,IOService*,OSObject*){assert(false);return false;}
  bool quiesceDSIPath(IOService*,IOService*,OSObject*,bool=false){assert(false);return false;}
- bool restoreDisplay13Ports(IOService*){assert(!held);return portsReady;}
+ bool restoreDisplay13Ports(IOService*){assert(!held);
+  if(changeDuringPorts){++display13FBPower.restoreEpoch;changeDuringPorts=false;}
+  return portsReady;}
  static bool prepareDisplay13Wake(IOService*){return hardwareReady;}
  static void recordDSIClient(IOService*,unsigned,uint32_t,uint32_t){}
  bool ownedDisplay13Framebuffer(IOService*)const;
@@ -69,6 +72,7 @@ unsigned wakes[3]{},ons[3]{},reentries=0;bool reenter=false;
 uint32_t event(IOService *fb,int what,void *arg){
  assert(!held);auto i=Display13FBMemory::field<uint32_t>(fb,0x1DC);assert(i<3);
  if(what==4){assert(arg==reinterpret_cast<void*>(1));++wakes[i];fb->bytes[0x199]|=0x20;
+  if(changeDuringWake){++display13FBPower.restoreEpoch;changeDuringWake=false;}
   if(reenter){reenter=false;++reentries;assert(XE::wrapDisplay13SetPowerState(fb,2)==kIOReturnNotReady);}
  }
  else {assert(what==8 && !arg);++ons[i];}return 0;
@@ -122,6 +126,20 @@ int main(){
   for(auto &fb:f.fb)assert(XE::wrapDisplay13SetPowerState(&fb,2)==0);
   for(unsigned i=0;i<3;++i)assert(wakes[i]==1 && ons[i]==1);
   assert(reentries==1 && !f.xe.displayWakeEventBusy);
+ }
+ // A new restore may start while the old generation is outside the lock.
+ // A stale completion must not power on the next generation's clients.
+ for(bool duringPorts:{false,true}){
+  Fixture f;for(auto &fb:f.fb)put(fb,0x4284,2U);
+  changeDuringPorts=duringPorts;changeDuringWake=!duringPorts;
+  assert(XE::wrapDisplay13SetPowerState(&f.fb[0],2)==kIOReturnNotReady);
+  assert(wakes[0]==unsigned(!duringPorts) && !wakes[1] && !wakes[2]);
+  assert(!ons[0] && !ons[1] && !ons[2] && !held && !f.xe.displayWakeEventBusy);
+  for(auto &fb:f.fb){assert(fb.refs==1);fb.bytes[0x199]=0;}
+  assert(XE::wrapDisplay13SetPowerState(&f.fb[0],2)==0);
+  assert(XE::wrapDisplay13SetPowerState(&f.fb[1],2)==0);
+  for(unsigned i=0;i<3;++i)
+   assert(wakes[i]==1+unsigned(!duringPorts && i==0) && ons[i]==1 && f.fb[i].refs==1);
  }
  {Fixture f;display13FBPower.restoreEpoch=0;
   for(auto &fb:f.fb)put(fb,0x4284,2U);
