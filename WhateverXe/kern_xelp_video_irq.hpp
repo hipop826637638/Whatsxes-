@@ -82,7 +82,12 @@ template<class IO> void service(IO &io,State &s,uint32_t snapshot,uint64_t &even
     // The bank read locks its snapshot. Always release that snapshot, including
     // faults, AFTER taking responsibility for every unresolved owned selector.
     io.write(Bank,snapshot);
-    s.delayMS=s.pending ? (retry && s.delayMS<100 ? (s.delayMS<50?s.delayMS*2:100) : s.delayMS) : 1;
+    // Only repeated failures of the same selectors justify backoff. A bank
+    // snapshot can introduce a new timeout while servicing a long-stalled
+    // peer. Give that selector the initial interval on the next arm. An
+    // already armed callout keeps its deadline; healthy traffic never rearms it.
+    if(!s.pending || (s.pending&~old))s.delayMS=1;
+    else if(retry && s.delayMS<100)s.delayMS=s.delayMS<50?s.delayMS*2:100;
 }
 inline void retire(State &s) {
     for(auto bit:bits)if(s.pending&bit)++s.retired;

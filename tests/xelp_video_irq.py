@@ -281,6 +281,18 @@ int main(int argc,char **argv) {
   hw.stale.push_back(media==1?0x80210111U:0x80010111U);
   process(bridge);checkHits(expect(media));assert(xelpIRQState.unknown==1 && !xelpIRQState.pending);stop();
  }
+ // A newly stalled VCS2 discovered on a VCS0 retry needs its own
+ // initial interval, even when VCS0 has reached maximum backoff.
+ {Hardware hw;start(hw);hw.bank=1;hw.delay[0]=~0U;
+  process(bridge);checkHits(0);
+  for(unsigned i=0;i<8;++i){fire();checkHits(0);}
+  assert(scheduled() && delay()==100);
+  hw.bank=4;hw.delay[1]=~0U;fire();checkHits(0);
+  assert(scheduled() && delay()==1 && xelpIRQState.pending==5);
+  hw.delay[1]=0;fire();checkHits(expect(4));
+  assert(scheduled() && xelpIRQState.pending==1);
+  hw.delay[0]=0;fire();checkHits(expect(1));
+  assert(!scheduled() && !xelpIRQState.pending);stop();}
  // All pending engines can fail together, then recover independently.
  {Hardware hw;start(hw);hw.bank=0x80000005U;for(auto &d:hw.delay)d=~0U;
   process(bridge);checkHits(0);assert(xelpIRQState.pending==0x80000005U && hw.reads<=303 && !hw.pending());
